@@ -21,30 +21,30 @@ from pathlib import Path
 from typing import Any
 
 SERVER_DIR = Path(__file__).resolve().parent
-PLUGIN_ROOT = SERVER_DIR.parent
-DEFAULT_DATA_DIR = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "lirmi-jefatura-ppt"
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+import app_paths  # noqa: E402
+
+PLUGIN_ROOT = app_paths.get_bundle_dir()
+DEFAULT_DATA_DIR = app_paths.get_default_data_dir()
 DEFAULT_PORT_START = 8865
 DEFAULT_PORT_END = 8885
 APP_NAME = "centro-jefatura"
 
-if str(SERVER_DIR) not in sys.path:
-    sys.path.insert(0, str(SERVER_DIR))
-
 
 def _resolve_default_data_dir() -> Path:
-    env_dir = os.environ.get("CENTRO_JEFATURA_DATA_DIR")
-    if env_dir:
-        return Path(env_dir)
-    return DEFAULT_DATA_DIR
+    return app_paths.get_default_data_dir()
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Servidor local standalone para Centro Jefatura.")
+    parser = argparse.ArgumentParser(description="Servidor local standalone para Centro Jefatura.", add_help=False)
     parser.add_argument("--data-dir", default=str(_resolve_default_data_dir()))
     parser.add_argument("--port-start", type=int, default=DEFAULT_PORT_START)
     parser.add_argument("--port-end", type=int, default=DEFAULT_PORT_END)
     parser.add_argument("--port", type=int, default=0)
-    return parser.parse_args(argv)
+    args, _ = parser.parse_known_args(argv)
+    return args
 
 
 _ARGS = _parse_args()

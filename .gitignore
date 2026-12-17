@@ -3,6 +3,16 @@ __pycache__/
 *.py[cod]
 *$py.class
 .venv/
+.venv-build/
+
+# Build & installer outputs
+dist/
+build/
+dist_node/
+*.exe
+*.zip
+*.sha256
+SHA256SUMS.txt
 
 # Local runtime, CDP profiles & student datasets (never push real student data)
 server/data/

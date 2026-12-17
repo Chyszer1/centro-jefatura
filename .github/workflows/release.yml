@@ -1,0 +1,52 @@
+name: Build and Release Windows
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Run tests
+        run: |
+          python -m pip install -r requirements.txt
+          python -m unittest discover -s tests -v
+
+      - name: Build Windows app & installer
+        shell: pwsh
+        run: ./packaging/build_windows.ps1
+
+      - name: Generate combined SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          Get-Content dist\*.sha256 | Set-Content dist\SHA256SUMS.txt -Encoding ASCII
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/CentroJefatura-Setup-*.exe
+            dist/centro-jefatura-win64-app-*.zip
+            dist/*.sha256
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

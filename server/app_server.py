@@ -18,16 +18,17 @@ from fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import app_paths
 import jefatura_cdp_sync
 import lirmi_exports
 
-PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PLUGIN_ROOT = str(app_paths.get_bundle_dir())
 UI_HTML_PATH = os.path.join(PLUGIN_ROOT, "ui", "app.html")
 GENERATOR_SCRIPT = os.path.join(PLUGIN_ROOT, "skills", "lirmi-jefatura-ppt", "scripts", "generar.cjs")
 APP_URI = "ui://lirmi-jefatura-ppt/panel.html"
 
 parser = argparse.ArgumentParser(add_help=False)
-parser.add_argument("--data-dir", default=os.path.join(PLUGIN_ROOT, "server", "data"))
+parser.add_argument("--data-dir", default=str(app_paths.get_default_data_dir()))
 args, _ = parser.parse_known_args()
 DATA_DIR = args.data_dir
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -606,12 +607,16 @@ def generate_jefatura_ppts(out_dir: str = "", create_subfolder: bool = True) -> 
         slug = _slugify_folder(report["course"])[:32]
         target_dir = os.path.join(base_dir, f"{slug}_{stamp}")
 
+    node_exe = app_paths.find_node()
+    if not node_exe:
+        raise RuntimeError("No se encontró Node.js para generar las presentaciones PPTX.")
+
     with tempfile.TemporaryDirectory(prefix="jefatura_csm_") as tmp_dir:
         tmp_json = os.path.join(tmp_dir, "entrada.json")
         with open(tmp_json, "w", encoding="utf-8") as f:
             json.dump(report, f, ensure_ascii=False)
         proc = subprocess.run(
-            ["node", GENERATOR_SCRIPT, tmp_json, target_dir],
+            [node_exe, GENERATOR_SCRIPT, tmp_json, target_dir],
             capture_output=True,
             text=True,
             encoding="utf-8",

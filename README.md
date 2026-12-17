@@ -15,3 +15,7 @@ Plugin independiente y aplicación de escritorio Windows (`.vbs` sin pantalla ne
   - **Atrasos y Riesgo**: detalle de atrasos, justificaciones, tiempo acumulado y alertas tempranas.
   - **Rankings, Nómina (PPT) y Salidas**: top 10 con empates, editor y generación de `jefatura-interno.pptx` y `jefatura-apoderados.pptx` (`scripts/generar.cjs` con `pptxgenjs@4.0.1`).
 - **Skill `lirmi-jefatura-ppt` y reglas (`rules/AGENTS.md`)**: resguardo de privacidad estudiantil, almacenamiento local privado en `%USERPROFILE%\.gemini\antigravity\plugin_data\lirmi-jefatura-ppt\` y operación en solo lectura en Lirmi.
+
+## Instalación en Windows (.exe)
+
+Puedes descargar el instalador `CentroJefatura-Setup-v*.exe` desde [GitHub Releases](https://github.com/Chyszer1/centro-jefatura/releases). Incluye Python, dependencias y Node.js embebido para sincronizar desde Lirmi y generar las presentaciones `.pptx` sin requerir Antigravity ni instalaciones previas.
