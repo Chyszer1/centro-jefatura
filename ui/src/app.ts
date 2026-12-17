@@ -387,6 +387,7 @@ interface StudentDossier {
   }[];
   timeline: {
     kind: string;
+    event_ref?: string;
     category: string;
     date: string;
     title: string;
@@ -396,6 +397,102 @@ interface StudentDossier {
     agreements: string;
     cutoff: string;
   }[];
+  alerts?: StudentAlertItem[];
+  interviews?: StudentInterviewItem[];
+  commitments?: StudentCommitmentItem[];
+  referrals?: StudentReferralItem[];
+}
+
+interface AlertRuleConfig {
+  rule_key: string;
+  dimension: string;
+  label: string;
+  enabled: boolean;
+  threshold: number;
+  secondary_threshold: number;
+  description: string;
+}
+
+interface StudentAlertItem {
+  id: number;
+  student_key: string;
+  student_name: string;
+  rule_key: string;
+  dimension: string;
+  severity: string;
+  period: string;
+  evidence: string;
+  next_action: string;
+  status: string;
+  snooze_until: string;
+  dismiss_reason: string;
+  resolution_note: string;
+  updated_at: string;
+}
+
+interface StudentInterviewItem {
+  id: number;
+  student_key: string;
+  student_name: string;
+  interview_date: string;
+  participants: string;
+  responsible: string;
+  topic: string;
+  linked_event_ref: string;
+  notes_local: string;
+  status: string;
+  next_review_date: string;
+}
+
+interface StudentCommitmentItem {
+  id: number;
+  student_key: string;
+  student_name: string;
+  interview_id: number | null;
+  alert_id: number | null;
+  responsible: string;
+  action_text: string;
+  due_date: string;
+  status: string;
+  outcome_note: string;
+  outcome_snapshot_id: number | null;
+  next_review_date: string;
+}
+
+interface StudentReferralItem {
+  id: number;
+  student_key: string;
+  student_name: string;
+  target_area: string;
+  referral_date: string;
+  reason_summary: string;
+  linked_event_ref: string;
+  status: string;
+  next_review_date: string;
+  outcome_note: string;
+}
+
+interface AgendaItem {
+  item_type: "commitment" | "interview" | "review" | "referral";
+  id: number;
+  student_key: string;
+  student_name: string;
+  date: string;
+  title: string;
+  responsible: string;
+  status: string;
+}
+
+interface ActiveJefaturaData {
+  overdue: AgendaItem[];
+  agenda_upcoming: AgendaItem[];
+  alerts: StudentAlertItem[];
+  interviews: StudentInterviewItem[];
+  commitments: StudentCommitmentItem[];
+  referrals: StudentReferralItem[];
+  recent_improvements: { student_key: string; name: string; grade_delta: number | null; att_delta: number | null }[];
+  recent_drops: { student_key: string; name: string; grade_delta: number | null; att_delta: number | null }[];
+  rules: AlertRuleConfig[];
 }
 
 interface StudentSearchHit {
@@ -434,6 +531,7 @@ interface DashboardPayload {
   history_snapshots?: HistorySnapshotItem[];
   report_versions?: ReportVersionItem[];
   db_backups?: DbBackupItem[];
+  active_jefatura?: ActiveJefaturaData;
   current_snapshot_id?: number | null;
   target_dir?: string;
   sync_status?: string;
@@ -448,6 +546,7 @@ interface DashboardPayload {
 
 type TabKey =
   | "resumen"
+  | "hoy"
   | "asistencia"
   | "estudiantes"
   | "anotaciones"
@@ -508,6 +607,31 @@ const state: {
   locked: boolean;
   showReconcil: boolean;
   dossier: StudentDossier | null;
+  dossierForm: "none" | "interview" | "commitment" | "referral";
+  ivDate: string;
+  ivResp: string;
+  ivPart: string;
+  ivTopic: string;
+  ivRef: string;
+  ivNotes: string;
+  ivNextRev: string;
+  cmResp: string;
+  cmAction: string;
+  cmDue: string;
+  cmNextRev: string;
+  cmAlertId: number | null;
+  rfArea: string;
+  rfReason: string;
+  rfNextRev: string;
+  hoySubTab: "agenda" | "alertas" | "seguimiento" | "reglas";
+  alertDimFilter: string;
+  alertStatusFilter: string;
+  alertDismissId: number | null;
+  alertDismissReason: string;
+  outcomeCommitId: number | null;
+  outcomeStatus: string;
+  outcomeNote: string;
+  rulesDraft: AlertRuleConfig[];
   globalSearch: string;
   globalSearchHits: StudentSearchHit[];
   compareAId: string;
@@ -554,6 +678,31 @@ const state: {
   locked: false,
   showReconcil: false,
   dossier: null,
+  dossierForm: "none",
+  ivDate: todayFormatted(),
+  ivResp: "Docente jefe",
+  ivPart: "Apoderado / Estudiante",
+  ivTopic: "",
+  ivRef: "",
+  ivNotes: "",
+  ivNextRev: "",
+  cmResp: "Estudiante / Apoderado",
+  cmAction: "",
+  cmDue: todayFormatted(),
+  cmNextRev: "",
+  cmAlertId: null,
+  rfArea: "Convivencia Escolar",
+  rfReason: "",
+  rfNextRev: "",
+  hoySubTab: "agenda",
+  alertDimFilter: "all",
+  alertStatusFilter: "active",
+  alertDismissId: null,
+  alertDismissReason: "",
+  outcomeCommitId: null,
+  outcomeStatus: "fulfilled",
+  outcomeNote: "",
+  rulesDraft: [],
   globalSearch: "",
   globalSearchHits: [],
   compareAId: "",
@@ -716,6 +865,9 @@ function syncDash(payload: DashboardPayload | null): void {
     } else {
       state.syncStartDate = defaultDatesForPeriod(payload.report.period, payload.report.cutoff).start;
     }
+  }
+  if (payload.active_jefatura?.rules && (state.rulesDraft.length === 0 || state.tab !== "hoy" || state.hoySubTab !== "reglas")) {
+    state.rulesDraft = JSON.parse(JSON.stringify(payload.active_jefatura.rules));
   }
   resetInactivityTimer();
 }
@@ -967,6 +1119,9 @@ async function handleOpenDossier(studentKey: string, studentName: string, course
   });
   if (res?.found && res.dossier) {
     state.dossier = res.dossier;
+    state.dossierForm = "none";
+    state.outcomeCommitId = null;
+    state.alertDismissId = null;
     state.activeModal = "dossier";
   } else {
     setToast("Aún no hay ficha histórica registrada en SQLite para ese estudiante.", "info");
@@ -1057,6 +1212,155 @@ async function handleGlobalStudentSearch(q: string): Promise<void> {
   });
   if (res?.items) {
     state.globalSearchHits = res.items;
+  }
+  render();
+}
+
+async function refreshDossierIfOpen(): Promise<void> {
+  if (state.activeModal === "dossier" && state.dossier) {
+    const res = await callServer<{ found?: boolean; dossier?: StudentDossier }>("get_student_dossier", {
+      student_key: state.dossier.student.student_key,
+      student_name: state.dossier.student.name,
+      course_name: state.dossier.student.course,
+    });
+    if (res?.found && res.dossier) {
+      state.dossier = res.dossier;
+    }
+  }
+}
+
+async function handleUpdateAlertStatus(
+  alertId: number,
+  action: "review" | "snooze" | "dismiss" | "close" | "reopen",
+  reason = ""
+): Promise<void> {
+  let snoozeUntil = "";
+  if (action === "snooze") {
+    const d = new Date(Date.now() + 7 * 86400_000);
+    snoozeUntil = `${String(d.getDate()).padStart(2, "0")}-${String(d.getMonth() + 1).padStart(2, "0")}-${d.getFullYear()}`;
+  }
+  const res = await callServer<DashboardPayload>("update_alert_status", {
+    alert_id: alertId,
+    action,
+    reason,
+    snooze_until: snoozeUntil,
+  });
+  if (res) {
+    state.alertDismissId = null;
+    state.alertDismissReason = "";
+    syncDash(res);
+    await refreshDossierIfOpen();
+    setToast(`Alerta #${alertId} actualizada.`, "ok");
+  }
+  render();
+}
+
+async function handleSaveAlertRules(): Promise<void> {
+  const res = await callServer<DashboardPayload>("save_alert_rules", { rules: state.rulesDraft });
+  if (res) {
+    syncDash(res);
+    state.rulesDraft = JSON.parse(JSON.stringify(res.active_jefatura?.rules || []));
+    setToast("Reglas de alerta guardadas y re-evaluadas.", "ok");
+  }
+  render();
+}
+
+async function handleSaveStudentInterview(): Promise<void> {
+  if (!state.dossier) return;
+  const res = await callServer<DashboardPayload>("save_student_interview", {
+    student_key: state.dossier.student.student_key,
+    student_name: state.dossier.student.name,
+    course_name: state.dossier.student.course,
+    interview_date: state.ivDate.trim(),
+    participants: state.ivPart.trim(),
+    responsible: state.ivResp.trim(),
+    topic: state.ivTopic.trim(),
+    linked_event_ref: state.ivRef.trim(),
+    notes_local: state.ivNotes.trim(),
+    status: "scheduled",
+    next_review_date: state.ivNextRev.trim(),
+  });
+  if (res) {
+    state.dossierForm = "none";
+    state.ivTopic = "";
+    state.ivNotes = "";
+    state.ivRef = "";
+    syncDash(res);
+    await refreshDossierIfOpen();
+    setToast("Entrevista agendada en seguimiento local.", "ok");
+  }
+  render();
+}
+
+async function handleSaveStudentCommitment(): Promise<void> {
+  if (!state.dossier) return;
+  const res = await callServer<DashboardPayload>("save_student_commitment", {
+    student_key: state.dossier.student.student_key,
+    student_name: state.dossier.student.name,
+    course_name: state.dossier.student.course,
+    alert_id: state.cmAlertId,
+    responsible: state.cmResp.trim(),
+    action_text: state.cmAction.trim(),
+    due_date: state.cmDue.trim(),
+    next_review_date: state.cmNextRev.trim() || state.cmDue.trim(),
+  });
+  if (res) {
+    state.dossierForm = "none";
+    state.cmAction = "";
+    state.cmAlertId = null;
+    syncDash(res);
+    await refreshDossierIfOpen();
+    setToast("Compromiso asignado y visible en agenda.", "ok");
+  }
+  render();
+}
+
+async function handleUpdateCommitmentOutcome(commitId: number): Promise<void> {
+  const res = await callServer<DashboardPayload>("update_commitment_outcome", {
+    commitment_id: commitId,
+    status: state.outcomeStatus,
+    outcome_note: state.outcomeNote.trim(),
+  });
+  if (res) {
+    state.outcomeCommitId = null;
+    state.outcomeNote = "";
+    syncDash(res);
+    await refreshDossierIfOpen();
+    setToast("Resultado de compromiso registrado.", "ok");
+  }
+  render();
+}
+
+async function handleSaveStudentReferral(): Promise<void> {
+  if (!state.dossier) return;
+  const res = await callServer<DashboardPayload>("save_student_referral", {
+    student_key: state.dossier.student.student_key,
+    student_name: state.dossier.student.name,
+    course_name: state.dossier.student.course,
+    target_area: state.rfArea.trim(),
+    referral_date: todayFormatted(),
+    reason_summary: state.rfReason.trim(),
+    next_review_date: state.rfNextRev.trim(),
+  });
+  if (res) {
+    state.dossierForm = "none";
+    state.rfReason = "";
+    syncDash(res);
+    await refreshDossierIfOpen();
+    setToast("Derivación interna registrada.", "ok");
+  }
+  render();
+}
+
+async function handleUpdateReferralStatus(referralId: number, status: string): Promise<void> {
+  const res = await callServer<DashboardPayload>("update_referral_status", {
+    referral_id: referralId,
+    status,
+  });
+  if (res) {
+    syncDash(res);
+    await refreshDossierIfOpen();
+    setToast(`Derivación #${referralId} actualizada.`, "ok");
   }
   render();
 }
@@ -2473,6 +2777,388 @@ function renderHistorialTab(dash: DashboardPayload): string {
   `;
 }
 
+function alertStatusBadge(status: string): string {
+  const s = (status || "").toLowerCase();
+  if (s === "open") return `<span class="fp-badge fp-badge-risk">Abierta (local)</span>`;
+  if (s === "reviewed") return `<span class="fp-badge fp-badge-pos">En revisión</span>`;
+  if (s === "snoozed") return `<span class="fp-badge fp-badge-obs">Pospuesta</span>`;
+  if (s === "dismissed") return `<span class="fp-badge fp-badge-obs">Descartada</span>`;
+  if (s === "closed") return `<span class="fp-badge fp-badge-pos">Cerrada</span>`;
+  return `<span class="fp-badge fp-badge-obs">${esc(status)}</span>`;
+}
+
+function alertSeverityBadge(sev: string): string {
+  const s = (sev || "").toLowerCase();
+  return s === "alta" || s === "high"
+    ? `<span class="fp-badge fp-badge-neg">Alta</span>`
+    : `<span class="fp-badge fp-badge-risk">Media</span>`;
+}
+
+function renderMiJefaturaHoyTab(dash: DashboardPayload): string {
+  const act = dash.active_jefatura;
+  if (!act) {
+    return `<section class="fp-panel"><div class="fp-muted">Sincroniza o carga un corte para activar alertas locales, agenda de entrevistas y seguimiento.</div></section>`;
+  }
+
+  const overdue = act.overdue || [];
+  const upcoming = act.agenda_upcoming || [];
+  const allAlerts = act.alerts || [];
+  const openAlerts = allAlerts.filter((a) => ["open", "reviewed", "snoozed"].includes(a.status));
+  const interviews = act.interviews || [];
+  const commitments = act.commitments || [];
+  const referrals = act.referrals || [];
+  const imps = act.recent_improvements || [];
+  const drops = act.recent_drops || [];
+  const rules = state.rulesDraft.length ? state.rulesDraft : act.rules || [];
+
+  const activeAlerts = allAlerts.filter((a) => {
+    const dimOk = state.alertDimFilter === "all" || a.dimension === state.alertDimFilter;
+    const stOk =
+      state.alertStatusFilter === "all"
+        ? true
+        : state.alertStatusFilter === "active"
+          ? ["open", "reviewed", "snoozed"].includes(a.status)
+          : a.status === state.alertStatusFilter;
+    return dimOk && stOk;
+  });
+
+  const subTabs: [typeof state.hoySubTab, string][] = [
+    ["agenda", `Agenda (${overdue.length + upcoming.length})`],
+    ["alertas", `Alertas locales (${openAlerts.length})`],
+    ["seguimiento", `Seguimiento (${commitments.filter((c) => ["pending", "in_progress"].includes(c.status)).length})`],
+    ["reglas", `Reglas (${rules.filter((r) => r.enabled).length}/${rules.length})`],
+  ];
+
+  const renderAgendaRows = (items: AgendaItem[], emptyMsg: string, isOverdue = false) =>
+    items.length
+      ? items
+          .map(
+            (it) => `
+              <div class="fp-rec-card">
+                <div class="fp-rec-head">
+                  <div>
+                    <span class="fp-badge ${isOverdue ? "fp-badge-neg" : "fp-badge-obs"}">${esc(it.item_type === "commitment" ? "Compromiso" : it.item_type === "interview" ? "Entrevista" : it.item_type === "referral" ? "Derivación" : "Revisión")}</span>
+                    <button type="button" class="fp-link-btn" data-open-dossier-key="${esc(it.student_key)}" data-open-dossier-name="${esc(it.student_name)}"><strong>${esc(it.student_name)}</strong></button>
+                  </div>
+                  <span class="fp-rec-meta">${esc(it.date)} · ${esc(it.responsible)}</span>
+                </div>
+                <div class="fp-rec-text">${esc(it.title)}</div>
+              </div>`
+          )
+          .join("")
+      : `<div class="fp-muted">${esc(emptyMsg)}</div>`;
+
+  let bodyHtml = "";
+  if (state.hoySubTab === "agenda") {
+    bodyHtml = `
+      <div class="fp-grid-2">
+        <section class="fp-panel fp-stack">
+          <div class="fp-chart-head">
+            <h2 class="fp-panel-title" style="margin:0">Vencimientos pendientes (${overdue.length})</h2>
+            <span class="fp-pill fp-pill-navy">Prioritario</span>
+          </div>
+          <div class="fp-rec-list">${renderAgendaRows(overdue, "Sin compromisos o revisiones vencidas.")}</div>
+        </section>
+        <section class="fp-panel fp-stack">
+          <div class="fp-chart-head">
+            <h2 class="fp-panel-title" style="margin:0">Agenda próximos 7 días (${upcoming.length})</h2>
+            <span class="fp-pill fp-pill-navy">Semana</span>
+          </div>
+          <div class="fp-rec-list">${renderAgendaRows(upcoming, "Sin entrevistas ni revisiones en los próximos 7 días.")}</div>
+        </section>
+      </div>
+      ${
+        imps.length || drops.length
+          ? `<div class="fp-grid-2">
+              <section class="fp-panel fp-stack">
+                <h2 class="fp-panel-title" style="margin:0">Mejoras recientes entre últimos cortes (${imps.length})</h2>
+                ${
+                  imps.length
+                    ? imps
+                        .map(
+                          (x) => `
+                            <div class="fp-file-row">
+                              <button type="button" class="fp-link-btn" data-open-dossier-key="${esc(x.student_key)}" data-open-dossier-name="${esc(x.name)}"><strong>${esc(x.name)}</strong></button>
+                              <span class="fp-sub">${x.grade_delta != null ? `Prom ${fmtDelta(x.grade_delta)}` : ""} ${x.att_delta != null ? `· Asist ${fmtDelta(x.att_delta, "%")}` : ""}</span>
+                            </div>`
+                        )
+                        .join("")
+                    : `<div class="fp-muted">Sin mejoras destacadas respecto del corte comparable anterior.</div>`
+                }
+              </section>
+              <section class="fp-panel fp-stack">
+                <h2 class="fp-panel-title" style="margin:0">Descensos recientes a observar (${drops.length})</h2>
+                ${
+                  drops.length
+                    ? drops
+                        .map(
+                          (x) => `
+                            <div class="fp-file-row">
+                              <button type="button" class="fp-link-btn" data-open-dossier-key="${esc(x.student_key)}" data-open-dossier-name="${esc(x.name)}"><strong>${esc(x.name)}</strong></button>
+                              <span class="fp-sub">${x.grade_delta != null ? `Prom ${fmtDelta(x.grade_delta)}` : ""} ${x.att_delta != null ? `· Asist ${fmtDelta(x.att_delta, "%")}` : ""}</span>
+                            </div>`
+                        )
+                        .join("")
+                    : `<div class="fp-muted">Sin descensos pronunciados respecto del corte comparable anterior.</div>`
+                }
+              </section>
+            </div>`
+          : ""
+      }`;
+  } else if (state.hoySubTab === "alertas") {
+    bodyHtml = `
+      <section class="fp-panel fp-stack">
+        <div class="fp-toolbar" style="justify-content:space-between">
+          <div>
+            <h2 class="fp-panel-title" style="margin:0">Alertas locales detectadas (${activeAlerts.length})</h2>
+            <div class="fp-sub">Reglas configurables locales sobre SQLite. No reemplazan la columna de alerta oficial de Lirmi ni evalúan faltantes como favorables.</div>
+          </div>
+          <div class="fp-toolbar">
+            <select id="selAlertDimFilter" class="fp-select">
+              <option value="all" ${state.alertDimFilter === "all" ? "selected" : ""}>Todas las dimensiones</option>
+              <option value="rendimiento" ${state.alertDimFilter === "rendimiento" ? "selected" : ""}>Rendimiento</option>
+              <option value="asistencia" ${state.alertDimFilter === "asistencia" ? "selected" : ""}>Asistencia</option>
+              <option value="puntualidad" ${state.alertDimFilter === "puntualidad" ? "selected" : ""}>Puntualidad</option>
+              <option value="convivencia" ${state.alertDimFilter === "convivencia" ? "selected" : ""}>Convivencia</option>
+              <option value="compromisos" ${state.alertDimFilter === "compromisos" ? "selected" : ""}>Compromisos</option>
+            </select>
+            <select id="selAlertStatusFilter" class="fp-select">
+              <option value="active" ${state.alertStatusFilter === "active" ? "selected" : ""}>Activas (abiertas/revisión/pospuestas)</option>
+              <option value="open" ${state.alertStatusFilter === "open" ? "selected" : ""}>Solo abiertas</option>
+              <option value="snoozed" ${state.alertStatusFilter === "snoozed" ? "selected" : ""}>Pospuestas</option>
+              <option value="closed" ${state.alertStatusFilter === "closed" ? "selected" : ""}>Cerradas</option>
+              <option value="dismissed" ${state.alertStatusFilter === "dismissed" ? "selected" : ""}>Descartadas</option>
+              <option value="all" ${state.alertStatusFilter === "all" ? "selected" : ""}>Todas</option>
+            </select>
+          </div>
+        </div>
+        <div class="fp-rec-list">
+          ${
+            activeAlerts.length
+              ? activeAlerts
+                  .map(
+                    (a) => `
+                      <div class="fp-rec-card">
+                        <div class="fp-rec-head">
+                          <div>
+                            ${alertSeverityBadge(a.severity)}
+                            ${alertStatusBadge(a.status)}
+                            <span class="fp-badge fp-badge-obs">${esc(a.dimension)}</span>
+                            <button type="button" class="fp-link-btn" data-open-dossier-key="${esc(a.student_key)}" data-open-dossier-name="${esc(a.student_name)}"><strong>${esc(a.student_name)}</strong></button>
+                          </div>
+                          <span class="fp-rec-meta">${esc(a.period)}${a.snooze_until ? ` · Pospuesta hasta ${esc(a.snooze_until)}` : ""}</span>
+                        </div>
+                        <div class="fp-rec-text"><strong>Evidencia:</strong> ${esc(a.evidence)}</div>
+                        <div class="fp-sub"><strong>Sugerencia:</strong> ${esc(a.next_action)}${a.dismiss_reason ? ` · <em>Motivo descarte: ${esc(a.dismiss_reason)}</em>` : ""}</div>
+                        <div class="fp-toolbar" style="margin-top:6px">
+                          <button type="button" class="fp-btn fp-btn-ghost" data-open-dossier-key="${esc(a.student_key)}" data-open-dossier-name="${esc(a.student_name)}">Abrir Ficha</button>
+                          ${
+                            ["open", "reviewed", "snoozed"].includes(a.status)
+                              ? `<button type="button" class="fp-btn fp-btn-ghost" data-alert-action="review" data-alert-id="${a.id}" ${state.busy ? "disabled" : ""}>Marcar en revisión</button>
+                                 <button type="button" class="fp-btn fp-btn-ghost" data-alert-action="snooze" data-alert-id="${a.id}" ${state.busy ? "disabled" : ""}>Posponer +7d</button>
+                                 <button type="button" class="fp-btn fp-btn-ghost" data-alert-dismiss-open="${a.id}" ${state.busy ? "disabled" : ""}>Descartar...</button>
+                                 <button type="button" class="fp-btn fp-btn-ghost" data-alert-action="close" data-alert-id="${a.id}" ${state.busy ? "disabled" : ""}>Cerrar</button>`
+                              : `<button type="button" class="fp-btn fp-btn-ghost" data-alert-action="reopen" data-alert-id="${a.id}" ${state.busy ? "disabled" : ""}>Reabrir</button>`
+                          }
+                        </div>
+                        ${
+                          state.alertDismissId === a.id
+                            ? `<div class="fp-toolbar" style="margin-top:8px">
+                                <input type="text" id="inpAlertDismissReason" class="fp-input" style="flex:1" placeholder="Motivo obligatorio para descartar esta alerta..." value="${esc(state.alertDismissReason)}" />
+                                <button type="button" id="btnConfirmAlertDismiss" class="fp-btn fp-btn-primary" data-alert-id="${a.id}">Confirmar descarte</button>
+                                <button type="button" id="btnCancelAlertDismiss" class="fp-btn">Cancelar</button>
+                              </div>`
+                            : ""
+                        }
+                      </div>`
+                  )
+                  .join("")
+              : `<div class="fp-muted">Sin alertas locales en este filtro.</div>`
+          }
+        </div>
+      </section>`;
+  } else if (state.hoySubTab === "seguimiento") {
+    bodyHtml = `
+      <div class="fp-stack">
+        <section class="fp-panel fp-stack">
+          <div class="fp-chart-head">
+            <h2 class="fp-panel-title" style="margin:0">Compromisos activos e históricos (${commitments.length})</h2>
+            <span class="fp-sub">Al cerrar un compromiso en un corte posterior, la evidencia se conserva sin atribuir causalidad automática.</span>
+          </div>
+          <div class="fp-rec-list">
+            ${
+              commitments.length
+                ? commitments
+                    .map(
+                      (c) => `
+                        <div class="fp-rec-card">
+                          <div class="fp-rec-head">
+                            <div>
+                              <span class="fp-badge ${c.status === "fulfilled" ? "fp-badge-pos" : c.status === "not_fulfilled" ? "fp-badge-neg" : "fp-badge-risk"}">${esc(c.status)}</span>
+                              <button type="button" class="fp-link-btn" data-open-dossier-key="${esc(c.student_key)}" data-open-dossier-name="${esc(c.student_name)}"><strong>${esc(c.student_name)}</strong></button>
+                            </div>
+                            <span class="fp-rec-meta">Plazo: ${esc(c.due_date)} · Resp: ${esc(c.responsible)}</span>
+                          </div>
+                          <div class="fp-rec-text">${esc(c.action_text)}</div>
+                          ${c.outcome_note ? `<div class="fp-sub"><strong>Resultado observado:</strong> ${esc(c.outcome_note)}${c.outcome_snapshot_id ? ` (Corte #${c.outcome_snapshot_id})` : ""}</div>` : ""}
+                          <div class="fp-toolbar" style="margin-top:6px">
+                            <button type="button" class="fp-btn fp-btn-ghost" data-open-outcome="${c.id}">Registrar resultado</button>
+                          </div>
+                          ${
+                            state.outcomeCommitId === c.id
+                              ? `<div class="fp-toolbar" style="margin-top:8px">
+                                  <select id="selOutcomeStatus" class="fp-select">
+                                    <option value="in_progress" ${state.outcomeStatus === "in_progress" ? "selected" : ""}>En progreso</option>
+                                    <option value="fulfilled" ${state.outcomeStatus === "fulfilled" ? "selected" : ""}>Cumplido</option>
+                                    <option value="partial" ${state.outcomeStatus === "partial" ? "selected" : ""}>Parcial</option>
+                                    <option value="not_fulfilled" ${state.outcomeStatus === "not_fulfilled" ? "selected" : ""}>No cumplido</option>
+                                  </select>
+                                  <input type="text" id="inpOutcomeNote" class="fp-input" style="flex:1" placeholder="Observación de resultado en este corte..." value="${esc(state.outcomeNote)}" />
+                                  <button type="button" id="btnSaveOutcome" class="fp-btn fp-btn-primary" data-commit-id="${c.id}">Guardar resultado</button>
+                                  <button type="button" id="btnCancelOutcome" class="fp-btn">Cancelar</button>
+                                </div>`
+                              : ""
+                          }
+                        </div>`
+                    )
+                    .join("")
+                : `<div class="fp-muted">Sin compromisos asignados aún. Abre la Ficha Integral de un estudiante para asignar uno.</div>`
+            }
+          </div>
+        </section>
+        <div class="fp-grid-2">
+          <section class="fp-panel fp-stack">
+            <h2 class="fp-panel-title" style="margin:0">Entrevistas locales (${interviews.length})</h2>
+            <div class="fp-rec-list">
+              ${
+                interviews.length
+                  ? interviews
+                      .map(
+                        (iv) => `
+                          <div class="fp-rec-card">
+                            <div class="fp-rec-head">
+                              <button type="button" class="fp-link-btn" data-open-dossier-key="${esc(iv.student_key)}" data-open-dossier-name="${esc(iv.student_name)}"><strong>${esc(iv.student_name)}</strong></button>
+                              <span class="fp-rec-meta">${esc(iv.interview_date)} · ${esc(iv.status)}</span>
+                            </div>
+                            <div class="fp-rec-text">${esc(iv.topic)}</div>
+                            <div class="fp-sub">${esc(iv.participants)}${iv.linked_event_ref ? ` · Ref: ${esc(iv.linked_event_ref)}` : ""}</div>
+                          </div>`
+                      )
+                      .join("")
+                  : `<div class="fp-muted">Sin entrevistas locales registradas.</div>`
+              }
+            </div>
+          </section>
+          <section class="fp-panel fp-stack">
+            <h2 class="fp-panel-title" style="margin:0">Derivaciones internas (${referrals.length})</h2>
+            <div class="fp-rec-list">
+              ${
+                referrals.length
+                  ? referrals
+                      .map(
+                        (rf) => `
+                          <div class="fp-rec-card">
+                            <div class="fp-rec-head">
+                              <div>
+                                <span class="fp-badge fp-badge-obs">${esc(rf.target_area)}</span>
+                                <button type="button" class="fp-link-btn" data-open-dossier-key="${esc(rf.student_key)}" data-open-dossier-name="${esc(rf.student_name)}"><strong>${esc(rf.student_name)}</strong></button>
+                              </div>
+                              <span class="fp-rec-meta">${esc(rf.referral_date)} · ${esc(rf.status)}</span>
+                            </div>
+                            <div class="fp-rec-text">${esc(rf.reason_summary)}</div>
+                            <div class="fp-toolbar" style="margin-top:6px">
+                              <button type="button" class="fp-btn fp-btn-ghost" data-ref-id="${rf.id}" data-ref-status="in_follow_up">En seguimiento</button>
+                              <button type="button" class="fp-btn fp-btn-ghost" data-ref-id="${rf.id}" data-ref-status="closed">Cerrar derivación</button>
+                            </div>
+                          </div>`
+                      )
+                      .join("")
+                  : `<div class="fp-muted">Sin derivaciones internas activas.</div>`
+              }
+            </div>
+          </section>
+        </div>
+      </div>`;
+  } else {
+    bodyHtml = `
+      <section class="fp-panel fp-stack">
+        <div class="fp-chart-head">
+          <div>
+            <h2 class="fp-panel-title" style="margin:0">Reglas configurables de alerta temprana</h2>
+            <div class="fp-sub">Cada regla evalúa únicamente datos completos/válidos. Al guardar se re-evalúa el último corte del curso.</div>
+          </div>
+          <button type="button" id="btnSaveAlertRules" class="fp-btn fp-btn-primary" ${state.busy ? "disabled" : ""}>Guardar reglas y re-evaluar</button>
+        </div>
+        <div class="fp-table-wrap">
+          <table class="fp-table">
+            <thead>
+              <tr>
+                <th>Activa</th>
+                <th>Dimensión</th>
+                <th>Regla</th>
+                <th class="fp-right">Umbral principal</th>
+                <th class="fp-right">Umbral secundario</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rules
+                .map(
+                  (r, idx) => `
+                    <tr>
+                      <td class="fp-center"><input type="checkbox" data-rule-enabled="${idx}" ${r.enabled ? "checked" : ""} /></td>
+                      <td><span class="fp-badge fp-badge-obs">${esc(r.dimension)}</span></td>
+                      <td>
+                        <strong>${esc(r.label)}</strong>
+                        <div class="fp-sub">${esc(r.description)}</div>
+                      </td>
+                      <td class="fp-right"><input type="number" step="0.1" class="fp-input-sm" data-rule-thresh="${idx}" value="${esc(r.threshold)}" /></td>
+                      <td class="fp-right"><input type="number" step="0.1" class="fp-input-sm" data-rule-sec="${idx}" value="${esc(r.secondary_threshold)}" /></td>
+                    </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </section>`;
+  }
+
+  return `
+    <div class="fp-stack">
+      <div class="fp-kpi-4">
+        <article class="fp-panel">
+          <div class="fp-stat-lbl">Compromisos / rev. vencidos</div>
+          <div class="fp-stat-hero-val" style="margin:4px 0;${overdue.length ? "color:var(--fp-coral)" : ""}">${overdue.length}</div>
+          <div class="fp-stat-sub">Plazo anterior o igual a hoy</div>
+        </article>
+        <article class="fp-panel">
+          <div class="fp-stat-lbl">Agenda próximos 7 días</div>
+          <div class="fp-stat-hero-val" style="margin:4px 0">${upcoming.length}</div>
+          <div class="fp-stat-sub">Entrevistas, revisiones y metas</div>
+        </article>
+        <article class="fp-panel">
+          <div class="fp-stat-lbl">Alertas locales activas</div>
+          <div class="fp-stat-hero-val" style="margin:4px 0">${openAlerts.length}</div>
+          <div class="fp-stat-sub">Configurables (separadas de Lirmi oficial)</div>
+        </article>
+        <article class="fp-panel">
+          <div class="fp-stat-lbl">Cambios entre cortes</div>
+          <div class="fp-stat-val" style="margin:4px 0">+${imps.length} / -${drops.length}</div>
+          <div class="fp-stat-sub">Mejoras y descensos detectados</div>
+        </article>
+      </div>
+      <div class="fp-pills" role="tablist">
+        ${subTabs
+          .map(
+            ([k, lbl]) =>
+              `<button type="button" class="fp-pill ${state.hoySubTab === k ? "is-active" : ""}" data-hoy-sub="${k}">${esc(lbl)}</button>`
+          )
+          .join("")}
+      </div>
+      ${bodyHtml}
+    </div>
+  `;
+}
+
 function renderSalidas(dash: DashboardPayload): string {
   const files = dash.existing_files || [];
   const versions = dash.report_versions || [];
@@ -2752,9 +3438,191 @@ function renderModals(dash: DashboardPayload | null, rep: ReportData | null): st
               : ""
           }
           ${
+            (d.alerts?.length || d.interviews?.length || d.commitments?.length || d.referrals?.length || true)
+              ? `<div class="fp-stack">
+                  <div class="fp-toolbar" style="justify-content:space-between">
+                    <div class="fp-stat-lbl">Jefatura activa local (separada de registros oficiales de Lirmi)</div>
+                    <div class="fp-toolbar">
+                      <button type="button" id="btnDossierNewInterview" class="fp-btn fp-btn-ghost">+ Preparar entrevista</button>
+                      <button type="button" id="btnDossierNewCommitment" class="fp-btn fp-btn-ghost">+ Asignar compromiso</button>
+                      <button type="button" id="btnDossierNewReferral" class="fp-btn fp-btn-ghost">+ Nueva derivación</button>
+                    </div>
+                  </div>
+                  ${
+                    state.dossierForm === "interview"
+                      ? `<div class="fp-panel fp-stack">
+                          <strong>Preparar entrevista (registro local)</strong>
+                          <div class="fp-grid-2">
+                            <input type="text" id="inpIvDate" class="fp-input" placeholder="Fecha DD-MM-YYYY" value="${esc(state.ivDate)}" />
+                            <input type="text" id="inpIvResp" class="fp-input" placeholder="Responsable" value="${esc(state.ivResp)}" />
+                            <input type="text" id="inpIvPart" class="fp-input" placeholder="Participantes (Apoderado / Estudiante)" value="${esc(state.ivPart)}" />
+                            <input type="text" id="inpIvNextRev" class="fp-input" placeholder="Próxima revisión (opcional DD-MM-YYYY)" value="${esc(state.ivNextRev)}" />
+                          </div>
+                          <input type="text" id="inpIvTopic" class="fp-input" placeholder="Tema / objetivo de la entrevista..." value="${esc(state.ivTopic)}" />
+                          ${
+                            d.timeline.length
+                              ? `<select id="selIvRef" class="fp-select">
+                                  <option value="">Sin evento Lirmi referenciado</option>
+                                  ${d.timeline
+                                    .filter((ev) => ev.event_ref)
+                                    .slice(0, 25)
+                                    .map((ev) => `<option value="${esc(ev.event_ref)}" ${state.ivRef === ev.event_ref ? "selected" : ""}>[${esc(ev.date)}] ${esc(ev.title)}</option>`)
+                                    .join("")}
+                                </select>`
+                              : ""
+                          }
+                          <textarea id="inpIvNotes" class="fp-textarea" style="min-height:60px" placeholder="Pauta o notas locales privadas...">${esc(state.ivNotes)}</textarea>
+                          <div class="fp-toolbar">
+                            <button type="button" id="btnHoySaveInterview" class="fp-btn fp-btn-primary" ${state.busy ? "disabled" : ""}>Guardar entrevista</button>
+                            <button type="button" id="btnDossierCancelForm" class="fp-btn">Cancelar</button>
+                          </div>
+                        </div>`
+                      : state.dossierForm === "commitment"
+                        ? `<div class="fp-panel fp-stack">
+                            <strong>Asignar compromiso (visible en Agenda)</strong>
+                            <div class="fp-grid-2">
+                              <input type="text" id="inpCmResp" class="fp-input" placeholder="Responsable" value="${esc(state.cmResp)}" />
+                              <input type="text" id="inpCmDue" class="fp-input" placeholder="Plazo DD-MM-YYYY" value="${esc(state.cmDue)}" />
+                              <input type="text" id="inpCmNextRev" class="fp-input" placeholder="Próxima revisión DD-MM-YYYY" value="${esc(state.cmNextRev)}" />
+                              <select id="selCmAlert" class="fp-select">
+                                <option value="">Sin alerta asociada</option>
+                                ${(d.alerts || [])
+                                  .filter((a) => ["open", "reviewed", "snoozed"].includes(a.status))
+                                  .map((a) => `<option value="${a.id}" ${state.cmAlertId === a.id ? "selected" : ""}>Alerta #${a.id}: ${esc(a.dimension)}</option>`)
+                                  .join("")}
+                              </select>
+                            </div>
+                            <input type="text" id="inpCmAction" class="fp-input" placeholder="Compromiso concreto acordado..." value="${esc(state.cmAction)}" />
+                            <div class="fp-toolbar">
+                              <button type="button" id="btnHoySaveCommitment" class="fp-btn fp-btn-primary" ${state.busy ? "disabled" : ""}>Guardar compromiso</button>
+                              <button type="button" id="btnDossierCancelForm" class="fp-btn">Cancelar</button>
+                            </div>
+                          </div>`
+                        : state.dossierForm === "referral"
+                          ? `<div class="fp-panel fp-stack">
+                              <strong>Registrar derivación interna</strong>
+                              <div class="fp-grid-2">
+                                <input type="text" id="inpRfArea" class="fp-input" placeholder="Área (Convivencia, PIE, Psicología...)" value="${esc(state.rfArea)}" />
+                                <input type="text" id="inpRfNextRev" class="fp-input" placeholder="Próxima revisión DD-MM-YYYY" value="${esc(state.rfNextRev)}" />
+                              </div>
+                              <input type="text" id="inpRfReason" class="fp-input" placeholder="Resumen del motivo de derivación..." value="${esc(state.rfReason)}" />
+                              <div class="fp-toolbar">
+                                <button type="button" id="btnHoySaveReferral" class="fp-btn fp-btn-primary" ${state.busy ? "disabled" : ""}>Guardar derivación</button>
+                                <button type="button" id="btnDossierCancelForm" class="fp-btn">Cancelar</button>
+                              </div>
+                            </div>`
+                          : ""
+                  }
+                  ${
+                    d.alerts?.length
+                      ? `<div class="fp-rec-list" style="max-height:150px">
+                          ${d.alerts
+                            .map(
+                              (a) => `
+                                <div class="fp-rec-card">
+                                  <div class="fp-rec-head">
+                                    <div>${alertSeverityBadge(a.severity)} ${alertStatusBadge(a.status)} <strong>${esc(a.dimension)}</strong></div>
+                                    <span class="fp-rec-meta">${esc(a.period)}</span>
+                                  </div>
+                                  <div class="fp-rec-text">${esc(a.evidence)}</div>
+                                  <div class="fp-toolbar" style="margin-top:4px">
+                                    ${
+                                      ["open", "reviewed", "snoozed"].includes(a.status)
+                                        ? `<button type="button" class="fp-btn fp-btn-ghost" data-alert-action="review" data-alert-id="${a.id}">Revisar</button>
+                                           <button type="button" class="fp-btn fp-btn-ghost" data-alert-action="snooze" data-alert-id="${a.id}">Posponer +7d</button>
+                                           <button type="button" class="fp-btn fp-btn-ghost" data-alert-dismiss-open="${a.id}">Descartar...</button>`
+                                        : `<button type="button" class="fp-btn fp-btn-ghost" data-alert-action="reopen" data-alert-id="${a.id}">Reabrir</button>`
+                                    }
+                                  </div>
+                                  ${
+                                    state.alertDismissId === a.id
+                                      ? `<div class="fp-toolbar" style="margin-top:6px">
+                                          <input type="text" id="inpAlertDismissReason" class="fp-input" style="flex:1" placeholder="Motivo obligatorio..." value="${esc(state.alertDismissReason)}" />
+                                          <button type="button" id="btnConfirmAlertDismiss" class="fp-btn fp-btn-primary" data-alert-id="${a.id}">Descartar</button>
+                                          <button type="button" id="btnCancelAlertDismiss" class="fp-btn">Cancelar</button>
+                                        </div>`
+                                      : ""
+                                  }
+                                </div>`
+                            )
+                            .join("")}
+                        </div>`
+                      : ""
+                  }
+                  ${
+                    d.commitments?.length
+                      ? `<div class="fp-rec-list" style="max-height:150px">
+                          ${d.commitments
+                            .map(
+                              (c) => `
+                                <div class="fp-rec-card">
+                                  <div class="fp-rec-head">
+                                    <div><span class="fp-badge ${c.status === "fulfilled" ? "fp-badge-pos" : c.status === "not_fulfilled" ? "fp-badge-neg" : "fp-badge-risk"}">Compromiso: ${esc(c.status)}</span></div>
+                                    <span class="fp-rec-meta">Plazo ${esc(c.due_date)} · ${esc(c.responsible)}</span>
+                                  </div>
+                                  <div class="fp-rec-text">${esc(c.action_text)}</div>
+                                  ${c.outcome_note ? `<div class="fp-sub">Resultado: ${esc(c.outcome_note)}${c.outcome_snapshot_id ? ` (Corte #${c.outcome_snapshot_id})` : ""}</div>` : ""}
+                                  <div class="fp-toolbar" style="margin-top:4px">
+                                    <button type="button" class="fp-btn fp-btn-ghost" data-open-outcome="${c.id}">Registrar resultado</button>
+                                  </div>
+                                  ${
+                                    state.outcomeCommitId === c.id
+                                      ? `<div class="fp-toolbar" style="margin-top:6px">
+                                          <select id="selOutcomeStatus" class="fp-select">
+                                            <option value="in_progress" ${state.outcomeStatus === "in_progress" ? "selected" : ""}>En progreso</option>
+                                            <option value="fulfilled" ${state.outcomeStatus === "fulfilled" ? "selected" : ""}>Cumplido</option>
+                                            <option value="partial" ${state.outcomeStatus === "partial" ? "selected" : ""}>Parcial</option>
+                                            <option value="not_fulfilled" ${state.outcomeStatus === "not_fulfilled" ? "selected" : ""}>No cumplido</option>
+                                          </select>
+                                          <input type="text" id="inpOutcomeNote" class="fp-input" style="flex:1" placeholder="Resultado observado..." value="${esc(state.outcomeNote)}" />
+                                          <button type="button" id="btnSaveOutcome" class="fp-btn fp-btn-primary" data-commit-id="${c.id}">Guardar</button>
+                                          <button type="button" id="btnCancelOutcome" class="fp-btn">Cancelar</button>
+                                        </div>`
+                                      : ""
+                                  }
+                                </div>`
+                            )
+                            .join("")}
+                        </div>`
+                      : ""
+                  }
+                  ${
+                    d.interviews?.length || d.referrals?.length
+                      ? `<div class="fp-rec-list" style="max-height:130px">
+                          ${(d.interviews || [])
+                            .map(
+                              (iv) => `
+                                <div class="fp-rec-card">
+                                  <div class="fp-rec-head">
+                                    <div><span class="fp-badge fp-badge-obs">Entrevista local</span> <strong>${esc(iv.topic)}</strong></div>
+                                    <span class="fp-rec-meta">${esc(iv.interview_date)} · ${esc(iv.responsible)}</span>
+                                  </div>
+                                  ${iv.notes_local ? `<div class="fp-rec-text">${esc(iv.notes_local)}</div>` : ""}
+                                </div>`
+                            )
+                            .join("")}
+                          ${(d.referrals || [])
+                            .map(
+                              (rf) => `
+                                <div class="fp-rec-card">
+                                  <div class="fp-rec-head">
+                                    <div><span class="fp-badge fp-badge-obs">Derivación: ${esc(rf.target_area)}</span> (${esc(rf.status)})</div>
+                                    <span class="fp-rec-meta">${esc(rf.referral_date)}</span>
+                                  </div>
+                                  <div class="fp-rec-text">${esc(rf.reason_summary)}</div>
+                                </div>`
+                            )
+                            .join("")}
+                        </div>`
+                      : ""
+                  }
+                </div>`
+              : ""
+          }
+          ${
             d.timeline.length
               ? `<div class="fp-stack">
-                  <div class="fp-stat-lbl">Línea de tiempo unificada (convivencia, entrevistas e inasistencias: ${d.timeline.length})</div>
+                  <div class="fp-stat-lbl">Línea de tiempo oficial Lirmi (convivencia, entrevistas e inasistencias: ${d.timeline.length})</div>
                   <div class="fp-rec-list" style="max-height:240px">
                     ${d.timeline
                       .slice(0, 60)
@@ -2939,7 +3807,7 @@ function render(): void {
         </div>`
       : "";
 
-  const projPrivateTabs: TabKey[] = ["estudiantes", "anotaciones", "atrasos", "historial", "nomina"];
+  const projPrivateTabs: TabKey[] = ["hoy", "estudiantes", "anotaciones", "atrasos", "historial", "nomina"];
   if (state.projectorMode && projPrivateTabs.includes(state.tab)) {
     state.tab = "resumen";
   }
@@ -2959,6 +3827,7 @@ function render(): void {
         </div>`;
     }
     if (state.tab === "resumen") mainHtml += renderResumen(rep, st, details);
+    else if (state.tab === "hoy") mainHtml += renderMiJefaturaHoyTab(dash);
     else if (state.tab === "asistencia") mainHtml += renderAsistenciaTab(rep, details);
     else if (state.tab === "estudiantes") mainHtml += renderEstudiantes(rep, details);
     else if (state.tab === "anotaciones") mainHtml += renderAnotaciones(details);
@@ -2972,8 +3841,12 @@ function render(): void {
   const annCount = details?.annotations_records?.length || 0;
   const riskCount = details?.risk_students?.length || 0;
   const snapCount = dash?.history_snapshots?.length || 0;
+  const hoyCount =
+    (dash?.active_jefatura?.overdue?.length || 0) +
+    (dash?.active_jefatura?.alerts?.filter((a) => ["open", "reviewed"].includes(a.status)).length || 0);
   const allTabs: [TabKey, string][] = [
     ["resumen", "Resumen"],
+    ["hoy", `Mi Jefatura Hoy${hoyCount ? ` (${hoyCount})` : ""}`],
     ["asistencia", "Asistencia"],
     ["estudiantes", `Estudiantes (${st?.total_students ?? 0})`],
     ["anotaciones", `Anotaciones${annCount ? ` (${annCount})` : ""}`],
@@ -3409,6 +4282,170 @@ function bindEvents(): void {
     state.compareBId = (e.target as HTMLSelectElement).value;
   });
   document.getElementById("btnCompareSnapshots")?.addEventListener("click", () => void handleCompareSnapshots());
+
+  // Phase 3: Mi Jefatura Hoy & Dossier follow-up handlers
+  document.querySelectorAll<HTMLElement>("[data-hoy-sub]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.hoySubTab = (btn.dataset.hoySub as typeof state.hoySubTab) || "agenda";
+      render();
+    });
+  });
+  document.getElementById("selAlertDimFilter")?.addEventListener("change", (e) => {
+    state.alertDimFilter = (e.target as HTMLSelectElement).value;
+    render();
+  });
+  document.getElementById("selAlertStatusFilter")?.addEventListener("change", (e) => {
+    state.alertStatusFilter = (e.target as HTMLSelectElement).value;
+    render();
+  });
+  document.querySelectorAll<HTMLElement>("[data-alert-action]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const aid = Number(btn.dataset.alertId);
+      const act = btn.dataset.alertAction as "review" | "snooze" | "dismiss" | "close" | "reopen";
+      if (aid && act) void handleUpdateAlertStatus(aid, act);
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-alert-dismiss-open]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.alertDismissId = Number(btn.dataset.alertDismissOpen) || null;
+      state.alertDismissReason = "";
+      render();
+    });
+  });
+  document.getElementById("inpAlertDismissReason")?.addEventListener("input", (e) => {
+    state.alertDismissReason = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("btnConfirmAlertDismiss")?.addEventListener("click", (e) => {
+    const aid = Number((e.currentTarget as HTMLElement).dataset.alertId);
+    if (aid) void handleUpdateAlertStatus(aid, "dismiss", state.alertDismissReason.trim());
+  });
+  document.getElementById("btnCancelAlertDismiss")?.addEventListener("click", () => {
+    state.alertDismissId = null;
+    state.alertDismissReason = "";
+    render();
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-open-outcome]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cid = Number(btn.dataset.openOutcome) || null;
+      state.outcomeCommitId = state.outcomeCommitId === cid ? null : cid;
+      state.outcomeStatus = "fulfilled";
+      state.outcomeNote = "";
+      render();
+    });
+  });
+  document.getElementById("selOutcomeStatus")?.addEventListener("change", (e) => {
+    state.outcomeStatus = (e.target as HTMLSelectElement).value;
+  });
+  document.getElementById("inpOutcomeNote")?.addEventListener("input", (e) => {
+    state.outcomeNote = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("btnSaveOutcome")?.addEventListener("click", (e) => {
+    const cid = Number((e.currentTarget as HTMLElement).dataset.commitId);
+    if (cid) void handleUpdateCommitmentOutcome(cid);
+  });
+  document.getElementById("btnCancelOutcome")?.addEventListener("click", () => {
+    state.outcomeCommitId = null;
+    state.outcomeNote = "";
+    render();
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-ref-status]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const rid = Number(btn.dataset.refId);
+      const st = btn.dataset.refStatus || "";
+      if (rid && st) void handleUpdateReferralStatus(rid, st);
+    });
+  });
+
+  document.querySelectorAll<HTMLInputElement>("[data-rule-enabled]").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      const idx = Number(chk.dataset.ruleEnabled);
+      if (state.rulesDraft[idx]) state.rulesDraft[idx].enabled = chk.checked;
+    });
+  });
+  document.querySelectorAll<HTMLInputElement>("[data-rule-thresh]").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const idx = Number(inp.dataset.ruleThresh);
+      if (state.rulesDraft[idx]) state.rulesDraft[idx].threshold = Number(inp.value);
+    });
+  });
+  document.querySelectorAll<HTMLInputElement>("[data-rule-sec]").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const idx = Number(inp.dataset.ruleSec);
+      if (state.rulesDraft[idx]) state.rulesDraft[idx].secondary_threshold = Number(inp.value);
+    });
+  });
+  document.getElementById("btnSaveAlertRules")?.addEventListener("click", () => void handleSaveAlertRules());
+
+  // Dossier local form controls
+  document.getElementById("btnDossierNewInterview")?.addEventListener("click", () => {
+    state.dossierForm = state.dossierForm === "interview" ? "none" : "interview";
+    render();
+  });
+  document.getElementById("btnDossierNewCommitment")?.addEventListener("click", () => {
+    state.dossierForm = state.dossierForm === "commitment" ? "none" : "commitment";
+    render();
+  });
+  document.getElementById("btnDossierNewReferral")?.addEventListener("click", () => {
+    state.dossierForm = state.dossierForm === "referral" ? "none" : "referral";
+    render();
+  });
+  document.getElementById("btnDossierCancelForm")?.addEventListener("click", () => {
+    state.dossierForm = "none";
+    render();
+  });
+  document.getElementById("inpIvDate")?.addEventListener("input", (e) => {
+    state.ivDate = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpIvResp")?.addEventListener("input", (e) => {
+    state.ivResp = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpIvPart")?.addEventListener("input", (e) => {
+    state.ivPart = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpIvNextRev")?.addEventListener("input", (e) => {
+    state.ivNextRev = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpIvTopic")?.addEventListener("input", (e) => {
+    state.ivTopic = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("selIvRef")?.addEventListener("change", (e) => {
+    state.ivRef = (e.target as HTMLSelectElement).value;
+  });
+  document.getElementById("inpIvNotes")?.addEventListener("input", (e) => {
+    state.ivNotes = (e.target as HTMLTextAreaElement).value;
+  });
+  document.getElementById("btnHoySaveInterview")?.addEventListener("click", () => void handleSaveStudentInterview());
+
+  document.getElementById("inpCmResp")?.addEventListener("input", (e) => {
+    state.cmResp = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpCmDue")?.addEventListener("input", (e) => {
+    state.cmDue = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpCmNextRev")?.addEventListener("input", (e) => {
+    state.cmNextRev = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("selCmAlert")?.addEventListener("change", (e) => {
+    const val = (e.target as HTMLSelectElement).value;
+    state.cmAlertId = val ? Number(val) : null;
+  });
+  document.getElementById("inpCmAction")?.addEventListener("input", (e) => {
+    state.cmAction = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("btnHoySaveCommitment")?.addEventListener("click", () => void handleSaveStudentCommitment());
+
+  document.getElementById("inpRfArea")?.addEventListener("input", (e) => {
+    state.rfArea = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpRfNextRev")?.addEventListener("input", (e) => {
+    state.rfNextRev = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpRfReason")?.addEventListener("input", (e) => {
+    state.rfReason = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("btnHoySaveReferral")?.addEventListener("click", () => void handleSaveStudentReferral());
 
   // Salidas links
   document.querySelectorAll<HTMLElement>("[data-open-uri]").forEach((btn) => {

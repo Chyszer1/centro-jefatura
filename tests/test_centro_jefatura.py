@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import subprocess
@@ -216,6 +217,11 @@ class TestCentroJefatura(unittest.TestCase):
                         self.assertIn("btnOpenClearModal", body)
                         self.assertIn("btnCompareSnapshots", body)
                         self.assertIn("btnBackupHistoryDb", body)
+                        self.assertIn("Mi Jefatura Hoy", body)
+                        self.assertIn("btnSaveAlertRules", body)
+                        self.assertIn("btnDossierNewInterview", body)
+                        self.assertIn("btnDossierNewCommitment", body)
+                        self.assertIn("btnDossierNewReferral", body)
                 finally:
                     srv.shutdown()
                     srv.server_close()
@@ -661,6 +667,203 @@ class TestCentroJefatura(unittest.TestCase):
                 dossier = dossier_res["dossier"]
                 self.assertGreaterEqual(len(dossier["history"]), 2)
                 self.assertGreaterEqual(len(dossier["subjects_evolution"]), 1)
+            finally:
+                app_server.DATA_DIR = old_data
+                app_server.STATE_FILE = old_state
+                app_server.DETAILS_FILE = old_det
+                app_server.SETTINGS_FILE = old_set
+
+    def test_phase3_alerts_dossier_interview_commitment_agenda_and_outcome(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_data, old_state, old_det, old_set = (
+                app_server.DATA_DIR,
+                app_server.STATE_FILE,
+                app_server.DETAILS_FILE,
+                app_server.SETTINGS_FILE,
+            )
+            try:
+                app_server.DATA_DIR = tmp
+                app_server.STATE_FILE = os.path.join(tmp, "current_report.json")
+                app_server.DETAILS_FILE = os.path.join(tmp, "current_details.json")
+                app_server.SETTINGS_FILE = os.path.join(tmp, "settings.json")
+
+                calif_1 = Path(tmp) / "calif_1.xlsx"
+                att_1 = Path(tmp) / "att_1.xlsx"
+                _make_calif_xlsx(
+                    calif_1,
+                    course="6° Básico A",
+                    period="Segundo semestre 2027",
+                    cutoff="01-08-2027",
+                    x_tag="X2",
+                    rows=[
+                        (1, "20111111-1", "Araya Soto Camila", 3.9, False),
+                        (2, "20222222-2", "Bustos Mora Diego", 6.0, False),
+                    ],
+                )
+                _make_att_students_xlsx(
+                    att_1,
+                    [("Araya Soto Camila", 79, "20111111-1"), ("Bustos Mora Diego", "", "20222222-2")],
+                    include_run=True,
+                )
+                b1 = lirmi_exports.build_jefatura_bundle(
+                    course="6° Básico A",
+                    period="Segundo semestre 2027",
+                    start_date="27-07-2027",
+                    cutoff="01-08-2027",
+                    calificaciones_path=str(calif_1),
+                    asistencia_estudiantes_path=str(att_1),
+                )
+                # Inject synthetic tardies, annotations & event timeline row for Camila; leave Diego attendance empty
+                b1["report"]["positive"] = 2
+                b1["report"]["negative"] = 4
+                b1["details"]["tardies_summary"] = {"total": 6, "hours": 0, "minutes": 30}
+                for sd in b1["details"]["students_detail"]:
+                    if "Araya" in sd["name"]:
+                        sd["tardies"] = 6
+                        sd["tardies_status"] = "verified"
+                        sd["negative"] = 4
+                        sd["positive"] = 1
+                        sd["annotations_status"] = "verified"
+                b1["details"]["annotations_records"] = [
+                    {
+                        "student": "Araya Soto Camila",
+                        "run": "20111111-1",
+                        "kind": "negative",
+                        "category": "Negativa",
+                        "date": "30-07-2027",
+                        "title": "Anotación demo",
+                        "subject": "Matemática",
+                        "author": "Docente Demo",
+                        "detail": "Falta material en aula.",
+                        "agreements": "",
+                    }
+                ]
+                app_server._save_state(b1["report"], is_demo=False, source_label="Corte 1", details=b1["details"])
+                sid1 = app_server._ingest_current_to_history(
+                    report=b1["report"], details=b1["details"], sync_meta=None, source_label="Corte 1"
+                )["snapshot_id"]
+                self.assertIsNotNone(sid1)
+                dash1 = app_server._dashboard_payload()
+                alerts1 = dash1["active_jefatura"]["alerts"]
+                camila_rules = {a["rule_key"] for a in alerts1 if "Araya" in a["student_name"]}
+                self.assertIn("grade_low", camila_rules)
+                self.assertIn("attendance_critical", camila_rules)
+                self.assertIn("tardies_high", camila_rules)
+                self.assertIn("convivencia_neg", camila_rules)
+                # Missing attendance/tardies/convivencia for Diego must never produce a spurious alert
+                diego_rules = {a["rule_key"] for a in alerts1 if "Bustos" in a["student_name"]}
+                self.assertNotIn("attendance_critical", diego_rules)
+                self.assertNotIn("attendance_preventive", diego_rules)
+                self.assertNotIn("tardies_high", diego_rules)
+                self.assertNotIn("convivencia_neg", diego_rules)
+
+                # Re-syncing identical snapshot keeps alert count untouched (no duplicates)
+                history_db.ingest_snapshot(
+                    tmp,
+                    school_name="Colegio Santa María",
+                    institution_id=21069,
+                    school_year=2027,
+                    report=b1["report"],
+                    details=b1["details"],
+                    sync_meta=None,
+                    source_label="Corte 1",
+                )
+                dash1_dup = app_server._dashboard_payload()
+                self.assertEqual(len(dash1_dup["active_jefatura"]["alerts"]), len(alerts1))
+
+                # Dismiss requires explicit reason; then dismiss and reopen works
+                target_alert = next(a for a in alerts1 if a["rule_key"] == "tardies_high")
+                with self.assertRaises(ValueError):
+                    app_server.update_alert_status(target_alert["id"], "dismiss", reason="")
+                app_server.update_alert_status(target_alert["id"], "dismiss", reason="Justificado por traslado")
+                app_server.update_alert_status(target_alert["id"], "reopen")
+
+                # Open dossier -> prepare interview linked to event_ref -> assign past-due + upcoming commitments
+                hits = app_server.search_history_students("Araya").structuredContent["items"]
+                sk = hits[0]["student_key"]
+                dos1 = app_server.get_student_dossier(student_key=sk).structuredContent["dossier"]
+                ev_ref = dos1["timeline"][0]["event_ref"]
+                self.assertTrue(ev_ref)
+
+                today = datetime.date.today()
+                overdue_date = (today - datetime.timedelta(days=2)).strftime("%d-%m-%Y")
+                upcoming_date = (today + datetime.timedelta(days=3)).strftime("%d-%m-%Y")
+
+                iv_res = app_server.save_student_interview(
+                    student_name="Araya Soto Camila",
+                    student_key=sk,
+                    course_name="6° Básico A",
+                    interview_date=upcoming_date,
+                    topic="Revisión rendimiento y asistencia",
+                    linked_event_ref=ev_ref,
+                    notes_local="Citar con cuaderno de seguimiento.",
+                ).structuredContent
+                self.assertGreaterEqual(len(iv_res["active_jefatura"]["agenda_upcoming"]), 1)
+
+                grade_alert = next(a for a in alerts1 if a["rule_key"] == "grade_low")
+                cm_res = app_server.save_student_commitment(
+                    student_name="Araya Soto Camila",
+                    student_key=sk,
+                    course_name="6° Básico A",
+                    alert_id=grade_alert["id"],
+                    action_text="Entregar guías atrasadas en fecha acordada",
+                    due_date=overdue_date,
+                ).structuredContent
+                commit_id = cm_res["saved_commitment"]["id"]
+
+                # Re-evaluating rules triggers commitment_overdue + overdue shows in Mi Jefatura Hoy
+                rules = cm_res["active_jefatura"]["rules"]
+                re_eval = app_server.save_alert_rules(rules).structuredContent["active_jefatura"]
+                self.assertTrue(any(a["rule_key"] == "commitment_overdue" for a in re_eval["alerts"]))
+                self.assertTrue(any(it["item_type"] == "commitment" for it in re_eval["overdue"]))
+
+                # Next cut: Camila improves -> record commitment outcome linking outcome_snapshot_id while preserving evidence
+                calif_2 = Path(tmp) / "calif_2.xlsx"
+                att_2 = Path(tmp) / "att_2.xlsx"
+                _make_calif_xlsx(
+                    calif_2,
+                    course="6° Básico A",
+                    period="Segundo semestre 2027",
+                    cutoff="01-09-2027",
+                    x_tag="X2",
+                    rows=[
+                        (1, "20111111-1", "Araya Soto Camila", 5.6, False),
+                        (2, "20222222-2", "Bustos Mora Diego", 6.1, False),
+                    ],
+                )
+                _make_att_students_xlsx(
+                    att_2,
+                    [("Araya Soto Camila", 88, "20111111-1"), ("Bustos Mora Diego", 94, "20222222-2")],
+                    include_run=True,
+                )
+                b2 = lirmi_exports.build_jefatura_bundle(
+                    course="6° Básico A",
+                    period="Segundo semestre 2027",
+                    start_date="27-07-2027",
+                    cutoff="01-09-2027",
+                    calificaciones_path=str(calif_2),
+                    asistencia_estudiantes_path=str(att_2),
+                )
+                app_server._save_state(b2["report"], is_demo=False, source_label="Corte 2", details=b2["details"])
+                sid2 = app_server._ingest_current_to_history(
+                    report=b2["report"], details=b2["details"], sync_meta=None, source_label="Corte 2"
+                )["snapshot_id"]
+                self.assertIsNotNone(sid2)
+                self.assertNotEqual(sid2, sid1)
+
+                out_dash = app_server.update_commitment_outcome(
+                    commit_id,
+                    status="fulfilled",
+                    outcome_note="Presenta trabajos y sube promedio en corte siguiente.",
+                ).structuredContent
+                self.assertEqual(out_dash["updated_commitment"]["outcome_snapshot_id"], sid2)
+                self.assertTrue(any("Araya" in x["name"] for x in out_dash["active_jefatura"]["recent_improvements"]))
+
+                dos2 = app_server.get_student_dossier(student_key=sk).structuredContent["dossier"]
+                self.assertEqual(dos2["commitments"][0]["status"], "fulfilled")
+                self.assertEqual(dos2["commitments"][0]["outcome_snapshot_id"], sid2)
+                self.assertEqual(len(dos2["interviews"]), 1)
+                self.assertGreaterEqual(len(dos2["timeline"]), 1)
             finally:
                 app_server.DATA_DIR = old_data
                 app_server.STATE_FILE = old_state

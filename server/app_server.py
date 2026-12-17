@@ -505,6 +505,8 @@ def _dashboard_payload(out_dir: str = "") -> dict[str, Any]:
     snapshots = history_db.list_snapshots(DATA_DIR)
     report_versions = history_db.list_report_versions(DATA_DIR)
     db_backups = history_db.list_backups(DATA_DIR)
+    course_hint = (state.get("report") or {}).get("course", "") if (state and not state.get("is_demo")) else ""
+    active_jefatura = history_db.get_mi_jefatura_hoy(DATA_DIR, course_name=course_hint)
 
     rb = updater._latest_rollback_backup(DATA_DIR)
     backup_info = _has_backup()
@@ -531,6 +533,7 @@ def _dashboard_payload(out_dir: str = "") -> dict[str, Any]:
         "history_snapshots": snapshots,
         "report_versions": report_versions,
         "db_backups": db_backups,
+        "active_jefatura": active_jefatura,
         "current_snapshot_id": state.get("snapshot_id") if state else None,
         "app_version": version.APP_VERSION,
         "github_repo": updater._resolve_repo(DATA_DIR),
@@ -1243,6 +1246,189 @@ def restore_history_db(backup_path: str) -> CallToolResult:
     dash["restore_result"] = res
     return CallToolResult(
         content=[TextContent(type="text", text=f"Base restaurada desde {res['restored_from']} ({res['snapshots_count']} cortes).")],
+        structuredContent=dash,
+    )
+
+
+@mcp.tool(name="save_alert_rules", title="Guardar reglas configurables de alertas", meta={"ui": {"visibility": ["app"]}})
+def save_alert_rules(rules: list[dict[str, Any]]) -> CallToolResult:
+    updated = history_db.save_alert_rules(DATA_DIR, rules)
+    dash = _dashboard_payload()
+    dash["saved_rules"] = updated
+    return CallToolResult(
+        content=[TextContent(type="text", text="Reglas de alerta guardadas y re-evaluadas.")],
+        structuredContent=dash,
+    )
+
+
+@mcp.tool(name="update_alert_status", title="Actualizar estado de alerta local", meta={"ui": {"visibility": ["app"]}})
+def update_alert_status(
+    alert_id: int,
+    action: str,
+    reason: str = "",
+    snooze_until: str = "",
+    resolution_note: str = "",
+) -> CallToolResult:
+    al = history_db.update_alert_status(
+        DATA_DIR,
+        alert_id,
+        action=action,
+        reason=reason,
+        snooze_until=snooze_until,
+        resolution_note=resolution_note,
+    )
+    dash = _dashboard_payload()
+    dash["updated_alert"] = al
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Alerta #{alert_id} → {al['status']}.")],
+        structuredContent=dash,
+    )
+
+
+@mcp.tool(name="save_student_interview", title="Registrar o actualizar entrevista", meta={"ui": {"visibility": ["app"]}})
+def save_student_interview(
+    student_name: str,
+    interview_date: str,
+    topic: str,
+    student_key: str = "",
+    course_name: str = "",
+    participants: str = "",
+    responsible: str = "Docente jefe",
+    linked_event_ref: str = "",
+    notes_local: str = "",
+    status: str = "scheduled",
+    next_review_date: str = "",
+    interview_id: int | None = None,
+) -> CallToolResult:
+    iv = history_db.save_student_interview(
+        DATA_DIR,
+        student_key=student_key,
+        student_name=student_name,
+        course_name=course_name,
+        interview_date=interview_date,
+        participants=participants,
+        responsible=responsible,
+        topic=topic,
+        linked_event_ref=linked_event_ref,
+        notes_local=notes_local,
+        status=status,
+        next_review_date=next_review_date,
+        interview_id=interview_id,
+    )
+    dash = _dashboard_payload()
+    dash["saved_interview"] = iv
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Entrevista registrada para {iv['student_name']}.")],
+        structuredContent=dash,
+    )
+
+
+@mcp.tool(name="save_student_commitment", title="Asignar compromiso de estudiante/apoderado", meta={"ui": {"visibility": ["app"]}})
+def save_student_commitment(
+    student_name: str,
+    action_text: str,
+    due_date: str,
+    student_key: str = "",
+    course_name: str = "",
+    interview_id: int | None = None,
+    alert_id: int | None = None,
+    responsible: str = "Estudiante / Apoderado",
+    next_review_date: str = "",
+) -> CallToolResult:
+    cm = history_db.save_student_commitment(
+        DATA_DIR,
+        student_key=student_key,
+        student_name=student_name,
+        course_name=course_name,
+        interview_id=interview_id,
+        alert_id=alert_id,
+        responsible=responsible,
+        action_text=action_text,
+        due_date=due_date,
+        next_review_date=next_review_date,
+    )
+    dash = _dashboard_payload()
+    dash["saved_commitment"] = cm
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Compromiso guardado (vence {cm['due_date']}).")],
+        structuredContent=dash,
+    )
+
+
+@mcp.tool(name="update_commitment_outcome", title="Registrar resultado de compromiso", meta={"ui": {"visibility": ["app"]}})
+def update_commitment_outcome(
+    commitment_id: int,
+    status: str,
+    outcome_note: str = "",
+    outcome_snapshot_id: int | None = None,
+    next_review_date: str = "",
+) -> CallToolResult:
+    st = _load_state()
+    snap_id = outcome_snapshot_id if outcome_snapshot_id is not None else (st.get("snapshot_id") if st else None)
+    cm = history_db.update_commitment_outcome(
+        DATA_DIR,
+        commitment_id,
+        status=status,
+        outcome_note=outcome_note,
+        outcome_snapshot_id=snap_id,
+        next_review_date=next_review_date,
+    )
+    dash = _dashboard_payload()
+    dash["updated_commitment"] = cm
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Compromiso #{commitment_id} → {cm['status']}.")],
+        structuredContent=dash,
+    )
+
+
+@mcp.tool(name="save_student_referral", title="Registrar derivación interna", meta={"ui": {"visibility": ["app"]}})
+def save_student_referral(
+    student_name: str,
+    target_area: str,
+    referral_date: str,
+    reason_summary: str,
+    student_key: str = "",
+    course_name: str = "",
+    linked_event_ref: str = "",
+    next_review_date: str = "",
+) -> CallToolResult:
+    rf = history_db.save_student_referral(
+        DATA_DIR,
+        student_key=student_key,
+        student_name=student_name,
+        course_name=course_name,
+        target_area=target_area,
+        referral_date=referral_date,
+        reason_summary=reason_summary,
+        linked_event_ref=linked_event_ref,
+        next_review_date=next_review_date,
+    )
+    dash = _dashboard_payload()
+    dash["saved_referral"] = rf
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Derivación a {rf['target_area']} registrada.")],
+        structuredContent=dash,
+    )
+
+
+@mcp.tool(name="update_referral_status", title="Actualizar estado de derivación", meta={"ui": {"visibility": ["app"]}})
+def update_referral_status(
+    referral_id: int,
+    status: str,
+    outcome_note: str = "",
+    next_review_date: str = "",
+) -> CallToolResult:
+    rf = history_db.update_referral_status(
+        DATA_DIR,
+        referral_id,
+        status=status,
+        outcome_note=outcome_note,
+        next_review_date=next_review_date,
+    )
+    dash = _dashboard_payload()
+    dash["updated_referral"] = rf
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Derivación #{referral_id} → {rf['status']}.")],
         structuredContent=dash,
     )
 

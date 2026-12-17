@@ -9,7 +9,7 @@ Privacy & architecture notes:
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import json
 import os
@@ -20,7 +20,82 @@ import zipfile
 
 import lirmi_exports
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+DEFAULT_ALERT_RULES: list[dict[str, Any]] = [
+    {
+        "rule_key": "grade_low",
+        "dimension": "rendimiento",
+        "label": "Promedio general bajo umbral",
+        "enabled": 1,
+        "threshold": 4.0,
+        "secondary_threshold": 0.0,
+        "description": "Genera alerta si el promedio general verificado es menor que el umbral configurado.",
+    },
+    {
+        "rule_key": "subjects_insufficient",
+        "dimension": "rendimiento",
+        "label": "Múltiples asignaturas bajo 4,0",
+        "enabled": 1,
+        "threshold": 2.0,
+        "secondary_threshold": 4.0,
+        "description": "Alerta si el estudiante tiene N o más asignaturas con nota numérica bajo el mínimo.",
+    },
+    {
+        "rule_key": "grade_drop",
+        "dimension": "rendimiento",
+        "label": "Caída relevante de promedio entre cortes",
+        "enabled": 1,
+        "threshold": 0.5,
+        "secondary_threshold": 0.0,
+        "description": "Alerta si el promedio general bajó al menos X décimas respecto al corte anterior compatible.",
+    },
+    {
+        "rule_key": "attendance_critical",
+        "dimension": "asistencia",
+        "label": "Asistencia oficial crítica (<85%)",
+        "enabled": 1,
+        "threshold": 85.0,
+        "secondary_threshold": 0.0,
+        "description": "Alerta alta si la asistencia oficial verificada está bajo el mínimo legal de promoción.",
+    },
+    {
+        "rule_key": "attendance_preventive",
+        "dimension": "asistencia",
+        "label": "Asistencia oficial preventiva (<90%)",
+        "enabled": 1,
+        "threshold": 90.0,
+        "secondary_threshold": 85.0,
+        "description": "Alerta preventiva si la asistencia verificada está entre el mínimo crítico y este umbral.",
+    },
+    {
+        "rule_key": "tardies_high",
+        "dimension": "puntualidad",
+        "label": "Atrasos acumulados reiterados",
+        "enabled": 1,
+        "threshold": 5.0,
+        "secondary_threshold": 0.0,
+        "description": "Alerta si los atrasos verificados en el período igualan o superan el umbral.",
+    },
+    {
+        "rule_key": "convivencia_neg",
+        "dimension": "convivencia",
+        "label": "Acumulación de registros negativos",
+        "enabled": 1,
+        "threshold": 3.0,
+        "secondary_threshold": 0.0,
+        "description": "Alerta si las anotaciones negativas verificadas igualan o superan el umbral.",
+    },
+    {
+        "rule_key": "commitment_overdue",
+        "dimension": "compromisos",
+        "label": "Compromiso local vencido",
+        "enabled": 1,
+        "threshold": 0.0,
+        "secondary_threshold": 0.0,
+        "description": "Alerta cuando existe un compromiso activo cuya fecha de vencimiento ya pasó.",
+    },
+]
 
 MIGRATIONS: list[tuple[int, str, list[str]]] = [
     (
@@ -183,6 +258,109 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             "CREATE INDEX IF NOT EXISTS idx_events_student ON snapshot_events(student_id, snapshot_id)",
         ],
     ),
+    (
+        2,
+        "Fase 3 Jefatura activa: reglas de alertas, alertas deduplicadas, entrevistas, compromisos y derivaciones",
+        [
+            """
+            CREATE TABLE IF NOT EXISTS alert_rules_config (
+                rule_key TEXT PRIMARY KEY,
+                dimension TEXT NOT NULL,
+                label TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                threshold REAL NOT NULL DEFAULT 0,
+                secondary_threshold REAL NOT NULL DEFAULT 0,
+                description TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS student_alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+                student_id INTEGER REFERENCES students(id) ON DELETE CASCADE,
+                student_key TEXT NOT NULL,
+                student_name TEXT NOT NULL,
+                rule_key TEXT NOT NULL,
+                dimension TEXT NOT NULL,
+                severity TEXT NOT NULL DEFAULT 'media',
+                period TEXT NOT NULL,
+                period_norm TEXT NOT NULL,
+                evidence TEXT NOT NULL,
+                source_snapshot_id INTEGER REFERENCES snapshots(id) ON DELETE SET NULL,
+                event_ref TEXT NOT NULL DEFAULT '',
+                next_action TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'open',
+                snooze_until TEXT NOT NULL DEFAULT '',
+                dismiss_reason TEXT NOT NULL DEFAULT '',
+                resolution_note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(course_id, student_key, rule_key, period_norm)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS student_interviews (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                course_id INTEGER REFERENCES courses(id) ON DELETE CASCADE,
+                student_id INTEGER REFERENCES students(id) ON DELETE CASCADE,
+                student_key TEXT NOT NULL,
+                student_name TEXT NOT NULL,
+                interview_date TEXT NOT NULL,
+                participants TEXT NOT NULL DEFAULT '',
+                responsible TEXT NOT NULL DEFAULT 'Docente jefe',
+                topic TEXT NOT NULL,
+                linked_event_ref TEXT NOT NULL DEFAULT '',
+                notes_local TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'scheduled',
+                next_review_date TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS student_commitments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                course_id INTEGER REFERENCES courses(id) ON DELETE CASCADE,
+                student_id INTEGER REFERENCES students(id) ON DELETE CASCADE,
+                student_key TEXT NOT NULL,
+                student_name TEXT NOT NULL,
+                interview_id INTEGER REFERENCES student_interviews(id) ON DELETE SET NULL,
+                alert_id INTEGER REFERENCES student_alerts(id) ON DELETE SET NULL,
+                responsible TEXT NOT NULL DEFAULT 'Estudiante / Apoderado',
+                action_text TEXT NOT NULL,
+                due_date TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                outcome_note TEXT NOT NULL DEFAULT '',
+                outcome_snapshot_id INTEGER REFERENCES snapshots(id) ON DELETE SET NULL,
+                next_review_date TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS student_referrals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                course_id INTEGER REFERENCES courses(id) ON DELETE CASCADE,
+                student_id INTEGER REFERENCES students(id) ON DELETE CASCADE,
+                student_key TEXT NOT NULL,
+                student_name TEXT NOT NULL,
+                target_area TEXT NOT NULL,
+                referral_date TEXT NOT NULL,
+                reason_summary TEXT NOT NULL,
+                linked_event_ref TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                next_review_date TEXT NOT NULL DEFAULT '',
+                outcome_note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_alerts_course_status ON student_alerts(course_id, status)",
+            "CREATE INDEX IF NOT EXISTS idx_commitments_due ON student_commitments(status, due_date)",
+            "CREATE INDEX IF NOT EXISTS idx_interviews_date ON student_interviews(status, interview_date)",
+        ],
+    ),
 ]
 
 
@@ -340,6 +518,7 @@ def ensure_initialized(
                     "INSERT INTO schema_migrations(version, applied_at, description) VALUES (?, ?, ?)",
                     (ver, _now_iso(), desc),
                 )
+        _seed_alert_rules(conn)
 
     # Import existing non-demo current_report.json once without inventing historical cuts
     if existing_state and not existing_state.get("is_demo") and existing_state.get("report"):
@@ -695,6 +874,7 @@ def ingest_snapshot(
                 ),
             )
 
+    evaluate_snapshot_alerts(data_dir, snapshot_id)
     return {"snapshot_id": snapshot_id, "deduplicated": False, "course_id": course_id}
 
 
@@ -1276,6 +1456,7 @@ def get_student_dossier(
             timeline.append(
                 {
                     "kind": ev["event_kind"],
+                    "event_ref": f"{ev['event_kind']}:{ev['event_hash']}",
                     "category": ev["category"],
                     "date": ev["event_date"],
                     "title": ev["title"],
@@ -1287,6 +1468,23 @@ def get_student_dossier(
                 }
             )
         timeline.sort(key=lambda item: _dmy_sort_key(item.get("date", "")), reverse=True)
+
+        alerts_rows = conn.execute(
+            "SELECT * FROM student_alerts WHERE student_key = ? ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'reviewed' THEN 1 WHEN 'snoozed' THEN 2 ELSE 3 END, id DESC",
+            (st_row["student_key"],),
+        ).fetchall()
+        interviews_rows = conn.execute(
+            "SELECT * FROM student_interviews WHERE student_key = ? ORDER BY id DESC",
+            (st_row["student_key"],),
+        ).fetchall()
+        commitments_rows = conn.execute(
+            "SELECT * FROM student_commitments WHERE student_key = ? ORDER BY id DESC",
+            (st_row["student_key"],),
+        ).fetchall()
+        referrals_rows = conn.execute(
+            "SELECT * FROM student_referrals WHERE student_key = ? ORDER BY id DESC",
+            (st_row["student_key"],),
+        ).fetchall()
 
         latest = history[-1] if history else None
         return {
@@ -1302,6 +1500,10 @@ def get_student_dossier(
             "history": history,
             "subjects_evolution": subjects_evolution,
             "timeline": timeline,
+            "alerts": [dict(r) for r in alerts_rows],
+            "interviews": [dict(r) for r in interviews_rows],
+            "commitments": [dict(r) for r in commitments_rows],
+            "referrals": [dict(r) for r in referrals_rows],
         }
 
 
@@ -1377,3 +1579,927 @@ def restore_backup(data_dir: str, backup_path: str) -> dict[str, Any]:
         src.close()
 
     return {"restored_from": src_path.name, "snapshots_count": len(list_snapshots(data_dir, limit=200))}
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 · Active Jefatura: Configurable Rules, Alerts, Interviews, Commitments, Agenda
+# ---------------------------------------------------------------------------
+
+
+def _to_iso_cmp(date_str: str) -> str:
+    s = (date_str or "").strip()
+    if not s:
+        return ""
+    y, m, d = _dmy_sort_key(s)
+    if y > 0:
+        return f"{y:04d}-{m:02d}-{d:02d}"
+    return ""
+
+
+def _seed_alert_rules(conn: sqlite3.Connection) -> None:
+    now = _now_iso()
+    for r in DEFAULT_ALERT_RULES:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO alert_rules_config(
+                rule_key, dimension, label, enabled, threshold, secondary_threshold, description, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                r["rule_key"],
+                r["dimension"],
+                r["label"],
+                int(r["enabled"]),
+                float(r["threshold"]),
+                float(r["secondary_threshold"]),
+                r["description"],
+                now,
+            ),
+        )
+
+
+def get_alert_rules(data_dir: str) -> list[dict[str, Any]]:
+    db_path = ensure_initialized(data_dir)
+    with _connect(db_path) as conn:
+        _seed_alert_rules(conn)
+        rows = conn.execute("SELECT * FROM alert_rules_config ORDER BY rowid ASC").fetchall()
+        return [
+            {
+                "rule_key": r["rule_key"],
+                "dimension": r["dimension"],
+                "label": r["label"],
+                "enabled": bool(r["enabled"]),
+                "threshold": r["threshold"],
+                "secondary_threshold": r["secondary_threshold"],
+                "description": r["description"],
+            }
+            for r in rows
+        ]
+
+
+def save_alert_rules(data_dir: str, rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    db_path = ensure_initialized(data_dir)
+    now = _now_iso()
+    with _connect(db_path) as conn:
+        _seed_alert_rules(conn)
+        for item in rules:
+            rkey = str(item.get("rule_key") or "").strip()
+            if not rkey:
+                continue
+            enabled = 1 if item.get("enabled", True) else 0
+            thr = float(item.get("threshold") or 0.0)
+            sec = float(item.get("secondary_threshold") or 0.0)
+            conn.execute(
+                "UPDATE alert_rules_config SET enabled = ?, threshold = ?, secondary_threshold = ?, updated_at = ? WHERE rule_key = ?",
+                (enabled, thr, sec, now, rkey),
+            )
+    snaps = list_snapshots(data_dir, limit=1)
+    if snaps:
+        evaluate_snapshot_alerts(data_dir, snaps[0]["id"])
+    return get_alert_rules(data_dir)
+
+
+def _upsert_alert_row(
+    conn: sqlite3.Connection,
+    *,
+    course_id: int,
+    student_id: int | None,
+    student_key: str,
+    student_name: str,
+    rule_key: str,
+    dimension: str,
+    severity: str,
+    period: str,
+    period_norm: str,
+    evidence: str,
+    snapshot_id: int | None,
+    event_ref: str,
+    next_action: str,
+) -> None:
+    now = _now_iso()
+    today_iso = datetime.now().strftime("%Y-%m-%d")
+    existing = conn.execute(
+        """
+        SELECT id, status, snooze_until, event_ref
+        FROM student_alerts
+        WHERE course_id = ? AND student_key = ? AND rule_key = ? AND period_norm = ?
+        """,
+        (course_id, student_key, rule_key, period_norm),
+    ).fetchone()
+    if not existing:
+        conn.execute(
+            """
+            INSERT INTO student_alerts(
+                course_id, student_id, student_key, student_name, rule_key, dimension,
+                severity, period, period_norm, evidence, source_snapshot_id, event_ref,
+                next_action, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
+            """,
+            (
+                course_id,
+                student_id,
+                student_key,
+                student_name,
+                rule_key,
+                dimension,
+                severity,
+                period,
+                period_norm,
+                evidence,
+                snapshot_id,
+                event_ref,
+                next_action,
+                now,
+                now,
+            ),
+        )
+        return
+
+    cur_status = existing["status"]
+    new_status = cur_status
+    if cur_status == "snoozed":
+        sn_iso = _to_iso_cmp(existing["snooze_until"] or "")
+        if not sn_iso or today_iso > sn_iso:
+            new_status = "open"
+    elif cur_status in ("dismissed", "closed"):
+        if existing["event_ref"] != event_ref:
+            # Reopen only if new underlying event count/record surfaced and it wasn't closed with same snapshot evidence
+            new_status = "open"
+
+    conn.execute(
+        """
+        UPDATE student_alerts
+        SET severity = ?, evidence = ?, source_snapshot_id = COALESCE(?, source_snapshot_id),
+            event_ref = ?, status = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (severity, evidence, snapshot_id, event_ref, new_status, now, existing["id"]),
+    )
+
+
+def evaluate_snapshot_alerts(data_dir: str, snapshot_id: int) -> dict[str, Any]:
+    """Evaluate local configurable rules without evaluating missing/ambiguous sources as favorable."""
+    db_path = ensure_initialized(data_dir)
+    today_iso = datetime.now().strftime("%Y-%m-%d")
+    created_or_updated = 0
+
+    with _connect(db_path) as conn:
+        _seed_alert_rules(conn)
+        snap = conn.execute(
+            "SELECT s.*, c.school_year FROM snapshots s JOIN courses c ON c.id = s.course_id WHERE s.id = ?",
+            (int(snapshot_id),),
+        ).fetchone()
+        if not snap:
+            return {"evaluated": 0}
+
+        rules = {
+            r["rule_key"]: dict(r)
+            for r in conn.execute("SELECT * FROM alert_rules_config").fetchall()
+        }
+        course_id = int(snap["course_id"])
+        period = str(snap["period"])
+        period_norm = str(snap["period_norm"])
+
+        # Previous compatible snapshot for grade_drop check
+        prev_snap = conn.execute(
+            """
+            SELECT s.id, s.period
+            FROM snapshots s JOIN courses c ON c.id = s.course_id
+            WHERE s.course_id = ? AND s.id < ? AND c.school_year = ?
+            ORDER BY s.id DESC
+            """,
+            (course_id, snap["id"], snap["school_year"]),
+        ).fetchall()
+        prev_map: dict[str, float] = {}
+        target_fam = _period_family(period)
+        compat_prev = next((p for p in prev_snap if _period_family(p["period"]) == target_fam), None)
+        if compat_prev:
+            for pr in conn.execute(
+                "SELECT st.student_key, si.grade FROM snapshot_indicators si JOIN students st ON st.id = si.student_id WHERE si.snapshot_id = ?",
+                (compat_prev["id"],),
+            ).fetchall():
+                if pr["grade"] is not None:
+                    prev_map[pr["student_key"]] = float(pr["grade"])
+
+        rows = conn.execute(
+            """
+            SELECT si.*, st.student_key
+            FROM snapshot_indicators si JOIN students st ON st.id = si.student_id
+            WHERE si.snapshot_id = ?
+            """,
+            (snap["id"],),
+        ).fetchall()
+
+        for row in rows:
+            skey = row["student_key"]
+            sid = int(row["student_id"])
+            sname = row["student_name"]
+            prov = json.loads(row["provenance_json"] or "{}")
+            subjs = json.loads(row["subjects_json"] or "{}")
+
+            # 1. Rendimiento: grade_low
+            r_gl = rules.get("grade_low")
+            if r_gl and r_gl["enabled"] and row["grade"] is not None:
+                g = float(row["grade"])
+                if g < float(r_gl["threshold"]):
+                    _upsert_alert_row(
+                        conn,
+                        course_id=course_id,
+                        student_id=sid,
+                        student_key=skey,
+                        student_name=sname,
+                        rule_key="grade_low",
+                        dimension="rendimiento",
+                        severity="alta",
+                        period=period,
+                        period_norm=period_norm,
+                        evidence=f"Promedio general {g:.1f} (< {float(r_gl['threshold']):.1f})",
+                        snapshot_id=snap["id"],
+                        event_ref=f"grade_low:{period_norm}",
+                        next_action="Revisar asignaturas descendidas y citar entrevista de apoyo académico.",
+                    )
+                    created_or_updated += 1
+
+            # 2. Rendimiento: subjects_insufficient
+            r_si = rules.get("subjects_insufficient")
+            if r_si and r_si["enabled"] and subjs:
+                min_sub = float(r_si["secondary_threshold"] or 4.0)
+                low_subjs = [
+                    (k.replace("(**) ", ""), float(v))
+                    for k, v in subjs.items()
+                    if isinstance(v, (int, float)) and float(v) < min_sub
+                ]
+                if len(low_subjs) >= int(r_si["threshold"]):
+                    sample = ", ".join(f"{n} ({val:.1f})" for n, val in low_subjs[:3])
+                    _upsert_alert_row(
+                        conn,
+                        course_id=course_id,
+                        student_id=sid,
+                        student_key=skey,
+                        student_name=sname,
+                        rule_key="subjects_insufficient",
+                        dimension="rendimiento",
+                        severity="alta" if len(low_subjs) >= 3 else "media",
+                        period=period,
+                        period_norm=period_norm,
+                        evidence=f"{len(low_subjs)} asignatura(s) bajo {min_sub:.1f}: {sample}",
+                        snapshot_id=snap["id"],
+                        event_ref=f"subjs_low:{len(low_subjs)}:{period_norm}",
+                        next_action="Acordar plan de estudio focalizado en asignaturas críticas.",
+                    )
+                    created_or_updated += 1
+
+            # 3. Rendimiento: grade_drop between compatible cuts
+            r_gd = rules.get("grade_drop")
+            if r_gd and r_gd["enabled"] and row["grade"] is not None and skey in prev_map:
+                drop = round(prev_map[skey] - float(row["grade"]), 2)
+                if drop >= float(r_gd["threshold"]):
+                    _upsert_alert_row(
+                        conn,
+                        course_id=course_id,
+                        student_id=sid,
+                        student_key=skey,
+                        student_name=sname,
+                        rule_key="grade_drop",
+                        dimension="rendimiento",
+                        severity="media",
+                        period=period,
+                        period_norm=period_norm,
+                        evidence=f"Baja de -{drop:.1f} pts ({prev_map[skey]:.1f} → {float(row['grade']):.1f})",
+                        snapshot_id=snap["id"],
+                        event_ref=f"drop:{prev_map[skey]:.1f}->{float(row['grade']):.1f}",
+                        next_action="Indagar causa de baja reciente en ficha y conversar con el estudiante.",
+                    )
+                    created_or_updated += 1
+
+            # 4 & 5. Asistencia: never evaluate missing/empty/ambiguous attendance as favorable
+            if row["attendance"] is not None and prov.get("att") not in ("ambiguous", "empty_cell", "unmatched", "source_missing"):
+                att = float(row["attendance"])
+                r_ac = rules.get("attendance_critical")
+                r_ap = rules.get("attendance_preventive")
+                if r_ac and r_ac["enabled"] and att < float(r_ac["threshold"]):
+                    _upsert_alert_row(
+                        conn,
+                        course_id=course_id,
+                        student_id=sid,
+                        student_key=skey,
+                        student_name=sname,
+                        rule_key="attendance_critical",
+                        dimension="asistencia",
+                        severity="alta",
+                        period=period,
+                        period_norm=period_norm,
+                        evidence=f"Asistencia oficial {att:.1f}% (< {float(r_ac['threshold']):.0f}%)",
+                        snapshot_id=snap["id"],
+                        event_ref=f"att_crit:{period_norm}",
+                        next_action="Revisar licencias médicas/justificaciones y citar a apoderado por riesgo de asistencia.",
+                    )
+                    created_or_updated += 1
+                elif r_ap and r_ap["enabled"] and att < float(r_ap["threshold"]):
+                    _upsert_alert_row(
+                        conn,
+                        course_id=course_id,
+                        student_id=sid,
+                        student_key=skey,
+                        student_name=sname,
+                        rule_key="attendance_preventive",
+                        dimension="asistencia",
+                        severity="media",
+                        period=period,
+                        period_norm=period_norm,
+                        evidence=f"Asistencia oficial {att:.1f}% (zona preventiva < {float(r_ap['threshold']):.0f}%)",
+                        snapshot_id=snap["id"],
+                        event_ref=f"att_prev:{period_norm}",
+                        next_action="Monitorear inasistencias recientes y enviar recordatorio preventivo.",
+                    )
+                    created_or_updated += 1
+
+            # 6. Puntualidad: tardies_high (only if verified source present)
+            r_tar = rules.get("tardies_high")
+            if r_tar and r_tar["enabled"] and row["tardies"] is not None and prov.get("tar") not in ("source_missing", "ambiguous"):
+                t_cnt = int(row["tardies"])
+                if t_cnt >= int(r_tar["threshold"]):
+                    _upsert_alert_row(
+                        conn,
+                        course_id=course_id,
+                        student_id=sid,
+                        student_key=skey,
+                        student_name=sname,
+                        rule_key="tardies_high",
+                        dimension="puntualidad",
+                        severity="alta" if t_cnt >= int(r_tar["threshold"]) * 2 else "media",
+                        period=period,
+                        period_norm=period_norm,
+                        evidence=f"{t_cnt} atraso(s) registrado(s) en {period}",
+                        snapshot_id=snap["id"],
+                        event_ref=f"tardies:{t_cnt}:{period_norm}",
+                        next_action="Acordar rutina de llegada puntual con familia/apoderado.",
+                    )
+                    created_or_updated += 1
+
+            # 7. Convivencia: convivencia_neg (only if verified annotations source present)
+            r_cov = rules.get("convivencia_neg")
+            if r_cov and r_cov["enabled"] and row["negative"] is not None and prov.get("ann") not in ("source_missing", "ambiguous"):
+                neg_cnt = int(row["negative"])
+                if neg_cnt >= int(r_cov["threshold"]):
+                    _upsert_alert_row(
+                        conn,
+                        course_id=course_id,
+                        student_id=sid,
+                        student_key=skey,
+                        student_name=sname,
+                        rule_key="convivencia_neg",
+                        dimension="convivencia",
+                        severity="alta" if neg_cnt >= int(r_cov["threshold"]) + 2 else "media",
+                        period=period,
+                        period_norm=period_norm,
+                        evidence=f"{neg_cnt} anotación(es) negativa(s) en {period}",
+                        snapshot_id=snap["id"],
+                        event_ref=f"neg:{neg_cnt}:{period_norm}",
+                        next_action="Revisar bitácora en Ficha y programar entrevista formativa.",
+                    )
+                    created_or_updated += 1
+
+        # 8. Compromisos vencidos
+        r_comp = rules.get("commitment_overdue")
+        if r_comp and r_comp["enabled"]:
+            c_rows = conn.execute(
+                "SELECT * FROM student_commitments WHERE status IN ('pending', 'in_progress', 'rescheduled')"
+            ).fetchall()
+            for cr in c_rows:
+                due_iso = _to_iso_cmp(cr["due_date"])
+                if due_iso and due_iso < today_iso:
+                    _upsert_alert_row(
+                        conn,
+                        course_id=int(cr["course_id"] or course_id),
+                        student_id=cr["student_id"],
+                        student_key=cr["student_key"],
+                        student_name=cr["student_name"],
+                        rule_key="commitment_overdue",
+                        dimension="compromisos",
+                        severity="alta",
+                        period=period,
+                        period_norm=period_norm,
+                        evidence=f"Compromiso vencido el {cr['due_date']}: {cr['action_text'][:80]}",
+                        snapshot_id=snap["id"],
+                        event_ref=f"comp_overdue:{cr['id']}:{cr['due_date']}",
+                        next_action="Registrar resultado en Ficha o reprogramar compromiso.",
+                    )
+                    created_or_updated += 1
+
+    return {"evaluated": created_or_updated, "snapshot_id": snapshot_id}
+
+
+def update_alert_status(
+    data_dir: str,
+    alert_id: int,
+    *,
+    action: str,
+    reason: str = "",
+    snooze_until: str = "",
+    resolution_note: str = "",
+) -> dict[str, Any]:
+    db_path = ensure_initialized(data_dir)
+    act = action.strip().lower()
+    valid_map = {
+        "review": "reviewed",
+        "snooze": "snoozed",
+        "dismiss": "dismissed",
+        "close": "closed",
+        "reopen": "open",
+    }
+    if act not in valid_map:
+        raise ValueError(f"Acción de alerta inválida: {action}")
+    if act == "dismiss" and not reason.strip():
+        raise ValueError("Debes indicar un motivo al descartar una alerta.")
+    if act == "snooze" and not _to_iso_cmp(snooze_until):
+        raise ValueError("Debes indicar una fecha válida (DD-MM-AAAA) para posponer la alerta.")
+
+    new_st = valid_map[act]
+    now = _now_iso()
+    with _connect(db_path) as conn:
+        row = conn.execute("SELECT * FROM student_alerts WHERE id = ?", (int(alert_id),)).fetchone()
+        if not row:
+            raise ValueError(f"No se encontró la alerta #{alert_id}.")
+        conn.execute(
+            """
+            UPDATE student_alerts
+            SET status = ?,
+                snooze_until = ?,
+                dismiss_reason = ?,
+                resolution_note = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                new_st,
+                snooze_until.strip() if act == "snooze" else "",
+                reason.strip() if act == "dismiss" else row["dismiss_reason"],
+                resolution_note.strip() if resolution_note.strip() else row["resolution_note"],
+                now,
+                int(alert_id),
+            ),
+        )
+        updated = conn.execute("SELECT * FROM student_alerts WHERE id = ?", (int(alert_id),)).fetchone()
+        return dict(updated)
+
+
+def _resolve_student_and_course(
+    conn: sqlite3.Connection,
+    *,
+    student_key: str,
+    student_name: str,
+    course_name: str = "",
+) -> tuple[int | None, int | None, str, str]:
+    st_row = None
+    if student_key.strip():
+        st_row = conn.execute("SELECT * FROM students WHERE student_key = ?", (student_key.strip(),)).fetchone()
+    if not st_row and student_name.strip():
+        st_row = conn.execute("SELECT * FROM students WHERE name_norm = ?", (lirmi_exports.norm_name(student_name),)).fetchone()
+    sid = int(st_row["id"]) if st_row else None
+    skey = str(st_row["student_key"]) if st_row else (student_key.strip() or f"name:{lirmi_exports.norm_name(student_name)}")
+    sname = str(st_row["canonical_name"]) if st_row else student_name.strip()
+
+    cid: int | None = None
+    if course_name.strip():
+        c = conn.execute(
+            "SELECT id FROM courses WHERE course_norm = ? ORDER BY school_year DESC, id DESC LIMIT 1",
+            (lirmi_exports.norm_text(course_name),),
+        ).fetchone()
+        if c:
+            cid = int(c["id"])
+    if cid is None and sid is not None:
+        e = conn.execute("SELECT course_id FROM enrollments WHERE student_id = ? ORDER BY last_seen_at DESC LIMIT 1", (sid,)).fetchone()
+        if e:
+            cid = int(e["course_id"])
+    if cid is None:
+        c2 = conn.execute("SELECT id FROM courses ORDER BY id DESC LIMIT 1").fetchone()
+        cid = int(c2["id"]) if c2 else None
+    return cid, sid, skey, sname
+
+
+def save_student_interview(
+    data_dir: str,
+    *,
+    student_key: str = "",
+    student_name: str,
+    course_name: str = "",
+    interview_date: str,
+    participants: str = "",
+    responsible: str = "Docente jefe",
+    topic: str,
+    linked_event_ref: str = "",
+    notes_local: str = "",
+    status: str = "scheduled",
+    next_review_date: str = "",
+    interview_id: int | None = None,
+) -> dict[str, Any]:
+    if not topic.strip():
+        raise ValueError("El tema o propósito de la entrevista es obligatorio.")
+    if not _to_iso_cmp(interview_date):
+        raise ValueError("La fecha de la entrevista debe tener formato DD-MM-AAAA.")
+    db_path = ensure_initialized(data_dir)
+    now = _now_iso()
+    with _connect(db_path) as conn:
+        cid, sid, skey, sname = _resolve_student_and_course(
+            conn, student_key=student_key, student_name=student_name, course_name=course_name
+        )
+        if interview_id:
+            conn.execute(
+                """
+                UPDATE student_interviews
+                SET interview_date = ?, participants = ?, responsible = ?, topic = ?,
+                    linked_event_ref = ?, notes_local = ?, status = ?, next_review_date = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    interview_date.strip(),
+                    participants.strip(),
+                    responsible.strip() or "Docente jefe",
+                    topic.strip(),
+                    linked_event_ref.strip(),
+                    notes_local.strip(),
+                    status.strip() or "scheduled",
+                    next_review_date.strip(),
+                    now,
+                    int(interview_id),
+                ),
+            )
+            iid = int(interview_id)
+        else:
+            cur = conn.execute(
+                """
+                INSERT INTO student_interviews(
+                    course_id, student_id, student_key, student_name, interview_date, participants,
+                    responsible, topic, linked_event_ref, notes_local, status, next_review_date,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cid,
+                    sid,
+                    skey,
+                    sname,
+                    interview_date.strip(),
+                    participants.strip(),
+                    responsible.strip() or "Docente jefe",
+                    topic.strip(),
+                    linked_event_ref.strip(),
+                    notes_local.strip(),
+                    status.strip() or "scheduled",
+                    next_review_date.strip(),
+                    now,
+                    now,
+                ),
+            )
+            iid = int(cur.lastrowid)
+        row = conn.execute("SELECT * FROM student_interviews WHERE id = ?", (iid,)).fetchone()
+        return dict(row)
+
+
+def save_student_commitment(
+    data_dir: str,
+    *,
+    student_key: str = "",
+    student_name: str,
+    course_name: str = "",
+    interview_id: int | None = None,
+    alert_id: int | None = None,
+    responsible: str = "Estudiante / Apoderado",
+    action_text: str,
+    due_date: str,
+    next_review_date: str = "",
+) -> dict[str, Any]:
+    if not action_text.strip():
+        raise ValueError("La descripción del compromiso es obligatoria.")
+    if not _to_iso_cmp(due_date):
+        raise ValueError("La fecha de vencimiento debe tener formato DD-MM-AAAA.")
+    db_path = ensure_initialized(data_dir)
+    now = _now_iso()
+    with _connect(db_path) as conn:
+        cid, sid, skey, sname = _resolve_student_and_course(
+            conn, student_key=student_key, student_name=student_name, course_name=course_name
+        )
+        cur = conn.execute(
+            """
+            INSERT INTO student_commitments(
+                course_id, student_id, student_key, student_name, interview_id, alert_id,
+                responsible, action_text, due_date, status, next_review_date, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+            """,
+            (
+                cid,
+                sid,
+                skey,
+                sname,
+                interview_id,
+                alert_id,
+                responsible.strip() or "Estudiante / Apoderado",
+                action_text.strip(),
+                due_date.strip(),
+                next_review_date.strip() or due_date.strip(),
+                now,
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM student_commitments WHERE id = ?", (int(cur.lastrowid),)).fetchone()
+        return dict(row)
+
+
+def update_commitment_outcome(
+    data_dir: str,
+    commitment_id: int,
+    *,
+    status: str,
+    outcome_note: str = "",
+    outcome_snapshot_id: int | None = None,
+    next_review_date: str = "",
+) -> dict[str, Any]:
+    valid_statuses = ("pending", "in_progress", "fulfilled", "not_fulfilled", "rescheduled")
+    st_clean = status.strip().lower()
+    if st_clean not in valid_statuses:
+        raise ValueError(f"Estado de compromiso inválido: {status}")
+    db_path = ensure_initialized(data_dir)
+    now = _now_iso()
+    with _connect(db_path) as conn:
+        row = conn.execute("SELECT * FROM student_commitments WHERE id = ?", (int(commitment_id),)).fetchone()
+        if not row:
+            raise ValueError(f"No se encontró el compromiso #{commitment_id}.")
+        conn.execute(
+            """
+            UPDATE student_commitments
+            SET status = ?, outcome_note = ?, outcome_snapshot_id = COALESCE(?, outcome_snapshot_id),
+                next_review_date = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                st_clean,
+                outcome_note.strip(),
+                outcome_snapshot_id,
+                next_review_date.strip() if next_review_date.strip() else row["next_review_date"],
+                now,
+                int(commitment_id),
+            ),
+        )
+        # Close overdue alert for this commitment if fulfilled
+        if st_clean in ("fulfilled", "not_fulfilled"):
+            conn.execute(
+                """
+                UPDATE student_alerts
+                SET status = 'closed', resolution_note = ?, updated_at = ?
+                WHERE student_key = ? AND rule_key = 'commitment_overdue' AND event_ref LIKE ?
+                """,
+                (f"Compromiso marcado como {st_clean}", now, row["student_key"], f"comp_overdue:{int(commitment_id)}:%"),
+            )
+        updated = conn.execute("SELECT * FROM student_commitments WHERE id = ?", (int(commitment_id),)).fetchone()
+        return dict(updated)
+
+
+def save_student_referral(
+    data_dir: str,
+    *,
+    student_key: str = "",
+    student_name: str,
+    course_name: str = "",
+    target_area: str,
+    referral_date: str,
+    reason_summary: str,
+    linked_event_ref: str = "",
+    next_review_date: str = "",
+) -> dict[str, Any]:
+    if not target_area.strip() or not reason_summary.strip():
+        raise ValueError("El área de derivación y el motivo breve son obligatorios.")
+    if not _to_iso_cmp(referral_date):
+        raise ValueError("La fecha de derivación debe tener formato DD-MM-AAAA.")
+    db_path = ensure_initialized(data_dir)
+    now = _now_iso()
+    with _connect(db_path) as conn:
+        cid, sid, skey, sname = _resolve_student_and_course(
+            conn, student_key=student_key, student_name=student_name, course_name=course_name
+        )
+        cur = conn.execute(
+            """
+            INSERT INTO student_referrals(
+                course_id, student_id, student_key, student_name, target_area, referral_date,
+                reason_summary, linked_event_ref, status, next_review_date, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+            """,
+            (
+                cid,
+                sid,
+                skey,
+                sname,
+                target_area.strip(),
+                referral_date.strip(),
+                reason_summary.strip(),
+                linked_event_ref.strip(),
+                next_review_date.strip(),
+                now,
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM student_referrals WHERE id = ?", (int(cur.lastrowid),)).fetchone()
+        return dict(row)
+
+
+def update_referral_status(
+    data_dir: str,
+    referral_id: int,
+    *,
+    status: str,
+    outcome_note: str = "",
+    next_review_date: str = "",
+) -> dict[str, Any]:
+    st_clean = status.strip().lower()
+    if st_clean not in ("pending", "in_progress", "closed"):
+        raise ValueError(f"Estado de derivación inválido: {status}")
+    db_path = ensure_initialized(data_dir)
+    now = _now_iso()
+    with _connect(db_path) as conn:
+        row = conn.execute("SELECT * FROM student_referrals WHERE id = ?", (int(referral_id),)).fetchone()
+        if not row:
+            raise ValueError(f"No se encontró la derivación #{referral_id}.")
+        conn.execute(
+            """
+            UPDATE student_referrals
+            SET status = ?, outcome_note = ?, next_review_date = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                st_clean,
+                outcome_note.strip() or row["outcome_note"],
+                next_review_date.strip() or row["next_review_date"],
+                now,
+                int(referral_id),
+            ),
+        )
+        updated = conn.execute("SELECT * FROM student_referrals WHERE id = ?", (int(referral_id),)).fetchone()
+        return dict(updated)
+
+
+def get_mi_jefatura_hoy(data_dir: str, course_name: str = "") -> dict[str, Any]:
+    """Aggregate overdue items, upcoming agenda (7d), active local alerts, recent improvements & follow-ups."""
+    db_path = get_db_path(data_dir)
+    if not db_path.is_file():
+        return {
+            "overdue": [],
+            "agenda_upcoming": [],
+            "alerts": [],
+            "interviews": [],
+            "commitments": [],
+            "referrals": [],
+            "recent_improvements": [],
+            "recent_drops": [],
+            "rules": DEFAULT_ALERT_RULES,
+        }
+
+    snaps = list_snapshots(data_dir, course_name=course_name, limit=2)
+    if snaps:
+        evaluate_snapshot_alerts(data_dir, snaps[0]["id"])
+
+    today = datetime.now().date()
+    today_iso = today.strftime("%Y-%m-%d")
+    horizon_iso = (today + timedelta(days=7)).strftime("%Y-%m-%d")
+
+    with _connect(db_path) as conn:
+        _seed_alert_rules(conn)
+        course_filter_sql = ""
+        params: list[Any] = []
+        if course_name.strip():
+            c_row = conn.execute(
+                "SELECT id FROM courses WHERE course_norm = ? ORDER BY school_year DESC, id DESC LIMIT 1",
+                (lirmi_exports.norm_text(course_name),),
+            ).fetchone()
+            if c_row:
+                course_filter_sql = " WHERE course_id = ?"
+                params = [int(c_row["id"])]
+
+        alerts = [
+            dict(r)
+            for r in conn.execute(
+                f"SELECT * FROM student_alerts{course_filter_sql} ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'reviewed' THEN 1 WHEN 'snoozed' THEN 2 ELSE 3 END, CASE severity WHEN 'alta' THEN 0 ELSE 1 END, id DESC",
+                params,
+            ).fetchall()
+        ]
+        interviews = [
+            dict(r)
+            for r in conn.execute(f"SELECT * FROM student_interviews{course_filter_sql} ORDER BY id DESC", params).fetchall()
+        ]
+        commitments = [
+            dict(r)
+            for r in conn.execute(f"SELECT * FROM student_commitments{course_filter_sql} ORDER BY id DESC", params).fetchall()
+        ]
+        referrals = [
+            dict(r)
+            for r in conn.execute(f"SELECT * FROM student_referrals{course_filter_sql} ORDER BY id DESC", params).fetchall()
+        ]
+
+    overdue: list[dict[str, Any]] = []
+    agenda_upcoming: list[dict[str, Any]] = []
+
+    for cm in commitments:
+        if cm["status"] in ("fulfilled", "not_fulfilled"):
+            continue
+        due_iso = _to_iso_cmp(cm["due_date"])
+        entry = {
+            "item_type": "commitment",
+            "id": cm["id"],
+            "student_key": cm["student_key"],
+            "student_name": cm["student_name"],
+            "date": cm["due_date"],
+            "date_iso": due_iso,
+            "title": cm["action_text"],
+            "responsible": cm["responsible"],
+            "status": cm["status"],
+        }
+        if due_iso and due_iso < today_iso:
+            overdue.append(entry)
+        elif due_iso and due_iso <= horizon_iso:
+            agenda_upcoming.append(entry)
+
+    for iv in interviews:
+        if iv["status"] == "cancelled":
+            continue
+        iv_iso = _to_iso_cmp(iv["interview_date"])
+        rev_iso = _to_iso_cmp(iv["next_review_date"])
+        if iv["status"] == "scheduled" and iv_iso:
+            item = {
+                "item_type": "interview",
+                "id": iv["id"],
+                "student_key": iv["student_key"],
+                "student_name": iv["student_name"],
+                "date": iv["interview_date"],
+                "date_iso": iv_iso,
+                "title": iv["topic"],
+                "responsible": iv["responsible"],
+                "status": iv["status"],
+            }
+            if iv_iso < today_iso:
+                overdue.append(item)
+            elif iv_iso <= horizon_iso:
+                agenda_upcoming.append(item)
+        elif rev_iso and today_iso <= rev_iso <= horizon_iso:
+            agenda_upcoming.append(
+                {
+                    "item_type": "review",
+                    "id": iv["id"],
+                    "student_key": iv["student_key"],
+                    "student_name": iv["student_name"],
+                    "date": iv["next_review_date"],
+                    "date_iso": rev_iso,
+                    "title": f"Revisión entrevista: {iv['topic']}",
+                    "responsible": iv["responsible"],
+                    "status": "scheduled",
+                }
+            )
+
+    for rf in referrals:
+        if rf["status"] == "closed":
+            continue
+        rev_iso = _to_iso_cmp(rf["next_review_date"])
+        if rev_iso:
+            item = {
+                "item_type": "referral",
+                "id": rf["id"],
+                "student_key": rf["student_key"],
+                "student_name": rf["student_name"],
+                "date": rf["next_review_date"],
+                "date_iso": rev_iso,
+                "title": f"Revisión derivación ({rf['target_area']}): {rf['reason_summary'][:60]}",
+                "responsible": rf["target_area"],
+                "status": rf["status"],
+            }
+            if rev_iso < today_iso:
+                overdue.append(item)
+            elif rev_iso <= horizon_iso:
+                agenda_upcoming.append(item)
+
+    overdue.sort(key=lambda x: x["date_iso"])
+    agenda_upcoming.sort(key=lambda x: x["date_iso"])
+
+    recent_improvements: list[dict[str, Any]] = []
+    recent_drops: list[dict[str, Any]] = []
+    if len(snaps) >= 2:
+        comp = compare_snapshots(data_dir, snaps[1]["id"], snaps[0]["id"])
+        if comp.get("compatible"):
+            for d in comp.get("student_deltas") or []:
+                gd = d.get("grade_delta")
+                ad = d.get("att_delta")
+                if (gd is not None and gd >= 0.3) or (ad is not None and ad >= 2.0):
+                    recent_improvements.append(d)
+                elif (gd is not None and gd <= -0.3) or (ad is not None and ad <= -2.0):
+                    recent_drops.append(d)
+            recent_improvements.sort(key=lambda x: (x.get("grade_delta") or 0.0, x.get("att_delta") or 0.0), reverse=True)
+            recent_drops.sort(key=lambda x: (x.get("grade_delta") or 0.0, x.get("att_delta") or 0.0))
+
+    return {
+        "overdue": overdue,
+        "agenda_upcoming": agenda_upcoming,
+        "alerts": alerts,
+        "interviews": interviews,
+        "commitments": commitments,
+        "referrals": referrals,
+        "recent_improvements": recent_improvements[:8],
+        "recent_drops": recent_drops[:8],
+        "rules": get_alert_rules(data_dir),
+    }
