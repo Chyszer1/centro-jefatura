@@ -7,7 +7,9 @@ Plugin independiente y aplicación de escritorio Windows (`.vbs` sin pantalla ne
 - **App de escritorio sin pantalla negra (`Centro_Jefatura.vbs`) + servidor local (`server/local_web_server.py`)**: ventana dedicada de Chrome/Edge con ícono del Colegio Santa María, acceso directo de escritorio y puerto local independiente (`8865–8885`).
 - **Sincronización rápida estilo Centro Lirmi (`Abrir_Chrome_Lirmi.vbs` + `server/jefatura_cdp_sync.py`)**: descarga en paralelo en solo lectura las planillas oficiales de calificaciones, asistencia, registros/anotaciones, atrasos y riesgo de repitencia desde tu sesión abierta de Lirmi.
 - **Panel interactivo (`ui/app.html`)**:
+  - **1° Semestre, 2° Semestre y Año completo**: selector de período para analizar notas (`X1`, `X2`, `XF`), asistencia, convivencia y atrasos de cada etapa.
   - **Resumen**: promedios, asistencia, convivencia, atrasos, alertas de repitencia y mapa de diapositivas.
+  - **Asistencia**: asistencia oficial vs simulación contando **licencias médicas** y **todos los días justificados** por curso y por estudiante, con desglose por motivo.
   - **Estudiantes**: vista integral por alumno con desglose de **notas por asignatura** e historial individual.
   - **Anotaciones**: bitácora filtrable por estudiante, tipo (`Positiva`, `Negativa`, `Observación`, `Entrevista`) y texto.
   - **Atrasos y Riesgo**: detalle de atrasos, justificaciones, tiempo acumulado y alertas tempranas.

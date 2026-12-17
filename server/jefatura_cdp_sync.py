@@ -209,6 +209,22 @@ async def _cdp_inspect_and_cookies(cdp_url: str, curso_id: int) -> dict[str, Any
             res = await call("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True})
             return res.get("result", {}).get("result", {}).get("value")
 
+        async def ensure_origin_cookie(url_check: str, domain_frag: str, cookies_cur: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            if any(domain_frag in (c.get("domain") or "") for c in cookies_cur):
+                return cookies_cur
+            await call("Page.navigate", {"url": url_check})
+            for _ in range(18):
+                await asyncio.sleep(0.3)
+                u = await eval_js("window.location.href") or ""
+                r = await eval_js("document.readyState")
+                if "login.lirmi.com" in u:
+                    raise PermissionError("AUTH_REQUIRED")
+                if domain_frag in u and r == "complete":
+                    await asyncio.sleep(0.4)
+                    break
+            resp = await call("Network.getAllCookies")
+            return resp.get("result", {}).get("cookies", [])
+
         cur_url = await eval_js("window.location.href") or ""
         if "login.lirmi.com" in cur_url:
             return {
@@ -262,26 +278,16 @@ async def _cdp_inspect_and_cookies(cdp_url: str, curso_id: int) -> dict[str, Any
                 "message": "Inicia sesión manualmente en la ventana de Chrome Lirmi y vuelve a presionar 'Sincronizar rápido'.",
             }
 
-        # Ensure libro.lirmi.com cookies are also present in jar
         cookies_resp = await call("Network.getAllCookies")
         cookies = cookies_resp.get("result", {}).get("cookies", [])
-        has_libro_cookie = any("libro.lirmi.com" in (c.get("domain") or "") for c in cookies)
-        if not has_libro_cookie:
-            await call("Page.navigate", {"url": "https://libro.lirmi.com/"})
-            for _ in range(18):
-                await asyncio.sleep(0.3)
-                u2 = await eval_js("window.location.href") or ""
-                r2 = await eval_js("document.readyState")
-                if "login.lirmi.com" in u2:
-                    return {
-                        "status": "AUTH_REQUIRED",
-                        "message": "Inicia sesión manualmente en Chrome Lirmi (libro) y vuelve a intentar.",
-                    }
-                if "libro.lirmi.com" in u2 and r2 == "complete":
-                    await asyncio.sleep(0.4)
-                    break
-            cookies_resp = await call("Network.getAllCookies")
-            cookies = cookies_resp.get("result", {}).get("cookies", [])
+        try:
+            cookies = await ensure_origin_cookie("https://libro.lirmi.com/", "libro.lirmi.com", cookies)
+            cookies = await ensure_origin_cookie("https://asistencia.lirmi.com/", "asistencia.lirmi.com", cookies)
+        except PermissionError:
+            return {
+                "status": "AUTH_REQUIRED",
+                "message": "Inicia sesión manualmente en Chrome Lirmi y vuelve a intentar.",
+            }
 
         return {
             "status": "READY",
@@ -318,14 +324,19 @@ def sync_jefatura_fast_cdp(
 
     inst_id = int(info.get("institucion_id") or 21069)
     p_low = lirmi_exports.norm_text(period)
-    periodo_id = 1 if "primer" in p_low else 2
+    if any(k in p_low for k in ("anual", "completo", "todos")):
+        periodo_id: int | None = None
+    elif "primer" in p_low:
+        periodo_id = 1
+    else:
+        periodo_id = 2
 
     today_dmY = datetime.now().strftime("%d-%m-%Y")
     today_iso = datetime.now().strftime("%Y-%m-%d")
-    resolved_cutoff_dmY = cutoff.strip() or today_dmY
+    resolved_cutoff_dmY = cutoff.strip() or (f"03-07-{today_iso[:4]}" if periodo_id == 1 else today_dmY)
     end_iso = _to_iso_date(resolved_cutoff_dmY, today_iso)
     year = end_iso[:4]
-    default_start_iso = f"{year}-03-04" if periodo_id == 1 else f"{year}-07-27"
+    default_start_iso = f"{year}-07-27" if periodo_id == 2 else f"{year}-03-04"
     start_iso = _to_iso_date(start_date, default_start_iso)
 
     session = requests.Session()
@@ -344,12 +355,12 @@ def sync_jefatura_fast_cdp(
     for old_f in Path(sync_dir).glob("*.xlsx"):
         old_f.unlink(missing_ok=True)
 
+    calif_url = f"https://libro.lirmi.com/docs/excel-reportes-calificaciones-cursos/view?curso_id={grupo_id}"
+    if periodo_id is not None:
+        calif_url += f"&periodo_id={periodo_id}"
+
     targets = [
-        (
-            "calificaciones",
-            "calificaciones.xlsx",
-            f"https://libro.lirmi.com/docs/excel-reportes-calificaciones-cursos/view?curso_id={grupo_id}&periodo_id={periodo_id}",
-        ),
+        ("calificaciones", "calificaciones.xlsx", calif_url),
         (
             "asistencia_cursos",
             "asistencia_cursos.xlsx",
@@ -359,6 +370,11 @@ def sync_jefatura_fast_cdp(
             "asistencia_estudiantes",
             "asistencia_estudiantes.xlsx",
             f"https://reflexion.lirmi.com/impresion/panel-asistencia/excel/estudiantes?fecha_inicio={start_iso}&fecha_termino={end_iso}&curso_aula_id={grupo_id}&profesor_jefe_id=&tipo_asistencia=&tipo_ensenanza_id=&orden=porcentaje&tipo_orden=desc",
+        ),
+        (
+            "detalle_inasistencias",
+            "detalle_inasistencias.xlsx",
+            f"https://asistencia.lirmi.com/impresion/justificacion-inasistencias?fecha_inicio={start_iso}&fecha_termino={end_iso}&cursos_ids[]={grupo_id}",
         ),
         (
             "registros_cursos",
@@ -397,7 +413,7 @@ def sync_jefatura_fast_cdp(
             f.write(r.content)
         return (key, "OK", out_path)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         results = list(pool.map(download_one, targets))
 
     downloaded: dict[str, str | None] = {k: (p if st == "OK" else None) for k, st, p in results}
@@ -422,6 +438,7 @@ def sync_jefatura_fast_cdp(
         calificaciones_path=downloaded.get("calificaciones"),
         asistencia_cursos_path=downloaded.get("asistencia_cursos"),
         asistencia_estudiantes_path=downloaded.get("asistencia_estudiantes"),
+        detalle_inasistencias_path=downloaded.get("detalle_inasistencias"),
         registros_cursos_path=downloaded.get("registros_cursos"),
         atrasos_cursos_path=downloaded.get("atrasos_cursos"),
         atrasos_estudiantes_path=downloaded.get("atrasos_estudiantes"),
@@ -444,6 +461,7 @@ def sync_jefatura_fast_cdp(
             "files_scanned": sum(1 for v in downloaded.values() if v),
             "grades_file": os.path.basename(downloaded["calificaciones"]) if downloaded.get("calificaciones") else None,
             "attendance_file": os.path.basename(downloaded["asistencia_estudiantes"] or downloaded["asistencia_cursos"]) if (downloaded.get("asistencia_estudiantes") or downloaded.get("asistencia_cursos")) else None,
+            "absences_file": os.path.basename(downloaded["detalle_inasistencias"]) if downloaded.get("detalle_inasistencias") else None,
             "annotations_file": os.path.basename(downloaded["registros_cursos"]) if downloaded.get("registros_cursos") else None,
             "tardies_file": os.path.basename(downloaded["atrasos_estudiantes"] or downloaded["atrasos_cursos"]) if (downloaded.get("atrasos_estudiantes") or downloaded.get("atrasos_cursos")) else None,
             "risk_file": os.path.basename(downloaded["riesgo_repitencia"]) if downloaded.get("riesgo_repitencia") else None,

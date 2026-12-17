@@ -42,8 +42,19 @@ interface StudentDetail {
   n_lista: number | null;
   name: string;
   grade: number | null;
+  grade_s1?: number | null;
+  grade_s2?: number | null;
   attendance: number | null;
   attendance_status: string;
+  working_days?: number | null;
+  attended_days?: number | null;
+  absences?: number;
+  medical_leaves?: number;
+  medical_appts?: number;
+  justified_days?: number;
+  unjustified_days?: number;
+  attendance_with_medical?: number | null;
+  attendance_with_justified?: number | null;
   subjects: Record<string, number | string | null>;
   positive: number;
   negative: number;
@@ -70,6 +81,34 @@ interface AnnotationRecord {
   agreements: string;
 }
 
+interface AbsenceRecord {
+  student: string;
+  date: string;
+  motivo: string;
+  justified_by: string;
+  is_justified: string;
+  is_medical_leave: string;
+}
+
+interface AttendanceSummary {
+  class_working_days: number | null;
+  total_student_days: number;
+  total_attended_days: number;
+  total_absences: number;
+  total_medical_leaves: number;
+  total_medical_appts: number;
+  total_justified: number;
+  total_unjustified: number;
+  pct_official: number;
+  pct_calculated_official: number;
+  pct_with_medical: number;
+  pct_with_justified: number;
+  gain_medical: number;
+  gain_justified: number;
+  motives_breakdown: { motivo: string; count: number }[];
+  absence_records: AbsenceRecord[];
+}
+
 interface RiskStudent {
   name: string;
   insufficient_subjects: string;
@@ -81,6 +120,7 @@ interface RiskStudent {
 interface DetailsPayload {
   start_date?: string;
   cutoff?: string;
+  is_annual?: boolean;
   withdrawn_count?: number;
   withdrawn_names?: string[];
   subjects?: string[];
@@ -99,6 +139,7 @@ interface DetailsPayload {
     accumulated_time: string;
     daily_avg_label: string;
   };
+  attendance_summary?: AttendanceSummary | null;
   risk_students?: RiskStudent[];
   students_detail?: StudentDetail[];
   warnings?: string[];
@@ -116,6 +157,7 @@ interface SyncMeta {
     files_scanned: number;
     grades_file: string | null;
     attendance_file: string | null;
+    absences_file?: string | null;
     annotations_file: string | null;
     tardies_file?: string | null;
     risk_file?: string | null;
@@ -154,6 +196,7 @@ interface DashboardPayload {
 
 type TabKey =
   | "resumen"
+  | "asistencia"
   | "estudiantes"
   | "anotaciones"
   | "atrasos"
@@ -168,10 +211,17 @@ const todayFormatted = (): string => {
   return `${dd}-${mm}-${d.getFullYear()}`;
 };
 
-const defaultStartForPeriod = (period: string, cutoff: string): string => {
-  const m = cutoff.match(/(\d{4})/);
+const defaultDatesForPeriod = (period: string, currentCutoff: string): { start: string; cutoff: string } => {
+  const m = currentCutoff.match(/(\d{4})/);
   const yr = m ? m[1] : String(new Date().getFullYear());
-  return period.toLowerCase().includes("primer") ? `04-03-${yr}` : `27-07-${yr}`;
+  const pLow = period.toLowerCase();
+  if (pLow.includes("primer")) {
+    return { start: `04-03-${yr}`, cutoff: `03-07-${yr}` };
+  }
+  if (pLow.includes("año") || pLow.includes("anual") || pLow.includes("todos")) {
+    return { start: `04-03-${yr}`, cutoff: todayFormatted() };
+  }
+  return { start: `27-07-${yr}`, cutoff: todayFormatted() };
 };
 
 const state: {
@@ -190,6 +240,8 @@ const state: {
   detailSearch: string;
   detailFilter: "all" | "risk" | "neg" | "tardy";
   selectedStudentName: string;
+  attSearch: string;
+  attFilter: "all" | "med" | "just" | "low85" | "rescued85";
   annSearch: string;
   annKindFilter: "all" | "positive" | "negative" | "observations" | "interviews";
   annStudentFilter: string;
@@ -215,6 +267,8 @@ const state: {
   detailSearch: "",
   detailFilter: "all",
   selectedStudentName: "",
+  attSearch: "",
+  attFilter: "all",
   annSearch: "",
   annKindFilter: "all",
   annStudentFilter: "",
@@ -226,7 +280,7 @@ const state: {
   jsonPasteDraft: "",
 };
 
-const app = new App({ name: "Centro Jefatura CSM", version: "2.0.0" }, {});
+const app = new App({ name: "Centro Jefatura CSM", version: "2.1.0" }, {});
 
 const ICONS = {
   refresh: `<svg class="fp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`,
@@ -328,7 +382,7 @@ function syncDash(payload: DashboardPayload | null): void {
     if (payload.details?.start_date) {
       state.syncStartDate = payload.details.start_date;
     } else {
-      state.syncStartDate = defaultStartForPeriod(payload.report.period, payload.report.cutoff);
+      state.syncStartDate = defaultDatesForPeriod(payload.report.period, payload.report.cutoff).start;
     }
   }
 }
@@ -577,6 +631,16 @@ function renderCourseSelectOptions(): string {
   return opts.join("");
 }
 
+function renderPeriodOptions(selected: string): string {
+  const options = ["Primer semestre 2026", "Segundo semestre 2026", "Año completo 2026"];
+  if (selected && !options.includes(selected)) {
+    options.unshift(selected);
+  }
+  return options
+    .map((p) => `<option value="${esc(p)}" ${selected === p ? "selected" : ""}>${esc(p)}</option>`)
+    .join("");
+}
+
 function renderKindBadge(kind: string, label?: string): string {
   if (kind === "positive") return `<span class="fp-badge fp-badge-pos">${esc(label || "Positiva")}</span>`;
   if (kind === "negative") return `<span class="fp-badge fp-badge-neg">${esc(label || "Negativa")}</span>`;
@@ -592,7 +656,7 @@ function renderOnboarding(): string {
         ${SHIELD_SVG}
         <div>
           <h2 class="fp-panel-title" style="margin-bottom:3px">Bienvenido al Centro Jefatura · Colegio Santa María</h2>
-          <p class="fp-sub" style="margin:0">Sincroniza en segundos los datos de tu curso desde Lirmi (notas, asistencia, anotaciones por estudiante, atrasos y riesgo de repitencia).</p>
+          <p class="fp-sub" style="margin:0">Analiza 1° Semestre, 2° Semestre o Año completo desde Lirmi: notas, asistencia real vs con licencias médicas y justificaciones, anotaciones, atrasos y riesgo de repitencia.</p>
         </div>
       </div>
 
@@ -603,10 +667,7 @@ function renderOnboarding(): string {
         </label>
         <label class="fp-field">
           <span>Período</span>
-          <select id="selOnboardPeriod" class="fp-select">
-            <option value="Primer semestre 2026" ${state.syncPeriod === "Primer semestre 2026" ? "selected" : ""}>Primer semestre 2026</option>
-            <option value="Segundo semestre 2026" ${state.syncPeriod === "Segundo semestre 2026" ? "selected" : ""}>Segundo semestre 2026</option>
-          </select>
+          <select id="selOnboardPeriod" class="fp-select">${renderPeriodOptions(state.syncPeriod)}</select>
         </label>
         <label class="fp-field">
           <span>Fecha inicio</span>
@@ -625,7 +686,7 @@ function renderOnboarding(): string {
         </button>
         <button type="button" id="btnOnboardFastSync" class="fp-action-card" ${state.busy ? "disabled" : ""}>
           <div class="fp-action-title">${ICONS.refresh} 2. Sincronizar rápido (CDP)</div>
-          <div class="fp-sub">Descarga en paralelo notas, asistencia, anotaciones individuales, atrasos y riesgo de repitencia en segundos.</div>
+          <div class="fp-sub">Descarga en paralelo notas, asistencia, detalle de inasistencias/licencias, anotaciones, atrasos y riesgo de repitencia.</div>
         </button>
         ${
           canMsg
@@ -660,6 +721,7 @@ function renderSummaryStrip(rep: ReportData, st: StatsData, details: DetailsPayl
   const tardies = details?.tardies_summary;
   const riskCount = details?.risk_students?.length ?? null;
   const withdrawn = details?.withdrawn_count ?? 0;
+  const attSum = details?.attendance_summary;
 
   return `
     <section class="fp-summary-strip" aria-label="Indicadores principales del curso">
@@ -673,10 +735,10 @@ function renderSummaryStrip(rep: ReportData, st: StatsData, details: DetailsPayl
         <div class="fp-stat-sub">${esc(rep.period)} · ${details?.start_date ? `Desde ${esc(details.start_date)} · ` : ""}Corte ${esc(rep.cutoff)}</div>
       </div>
       <div class="fp-stat-rail-4">
-        <button type="button" class="fp-stat-cell fp-stat-btn" data-go-tab="resumen">
+        <button type="button" class="fp-stat-cell fp-stat-btn" data-go-tab="asistencia">
           <span class="fp-stat-lbl">Asistencia oficial</span>
           <span class="fp-stat-val">${rep.classAttendance === null ? "Sin dato" : esc(fmtNum(rep.classAttendance)) + " %"}</span>
-          <span class="fp-stat-sub">${st.with_attendance}/${st.total_students} con registro</span>
+          <span class="fp-stat-sub">${attSum ? `+Justif: ${fmtNum(attSum.pct_with_justified, 1)}%` : `${st.with_attendance}/${st.total_students} con registro`}</span>
         </button>
         <button type="button" class="fp-stat-cell fp-stat-btn" data-go-tab="anotaciones">
           <span class="fp-stat-lbl">Anotaciones</span>
@@ -710,7 +772,7 @@ function renderSyncMetaBanner(): string {
   if (!src && !warns.length) return "";
   return `
     <section class="fp-warn-banner">
-      <div><strong>Fuente Lirmi:</strong> ${src ? `${src.files_scanned} archivo(s) · Notas: ${esc(src.grades_file || "—")} · Asist: ${esc(src.attendance_file || "—")} · Anot: ${esc(src.annotations_file || "—")} · Atrasos: ${esc(src.tardies_file || "—")} · Riesgo: ${esc(src.risk_file || "—")}` : ""}</div>
+      <div><strong>Fuente Lirmi:</strong> ${src ? `${src.files_scanned} archivo(s) · Notas: ${esc(src.grades_file || "—")} · Asist: ${esc(src.attendance_file || "—")} · Inasist: ${esc(src.absences_file || "—")} · Anot: ${esc(src.annotations_file || "—")} · Atrasos: ${esc(src.tardies_file || "—")} · Riesgo: ${esc(src.risk_file || "—")}` : ""}</div>
       ${warns.length ? `<ul>${warns.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}
     </section>
   `;
@@ -729,6 +791,7 @@ function renderResumen(rep: ReportData, st: StatsData, details: DetailsPayload |
   const annSum = details?.annotations_summary;
   const tardies = details?.tardies_summary;
   const riskCount = details?.risk_students?.length ?? 0;
+  const attSum = details?.attendance_summary;
 
   return `
     ${renderSyncMetaBanner()}
@@ -736,16 +799,30 @@ function renderResumen(rep: ReportData, st: StatsData, details: DetailsPayload |
       <article class="fp-panel fp-chart-card">
         <div class="fp-chart-head">
           <h2 class="fp-panel-title" style="margin:0">Aprendizaje y Asistencia</h2>
-          <button type="button" class="fp-chart-link" data-go-tab="estudiantes">Ver estudiantes</button>
+          <button type="button" class="fp-chart-link" data-go-tab="asistencia">Ver asistencia</button>
         </div>
         <div class="fp-gauge-wrap">
           ${renderGaugeSvg(rep.classGrade)}
           <div class="fp-dual-bars">
             <div class="fp-h-bar-row">
-              <span class="fp-h-bar-lbl">Asist.</span>
-              <span class="fp-h-bar-track"><span class="fp-h-bar-fill is-ok" style="width:${Math.min(100, Math.max(0, attPct))}%"></span></span>
+              <span class="fp-h-bar-lbl" style="width:92px">Oficial</span>
+              <span class="fp-h-bar-track"><span class="fp-h-bar-fill is-navy" style="width:${Math.min(100, Math.max(0, attPct))}%"></span></span>
               <span class="fp-h-bar-val">${rep.classAttendance === null ? "—" : esc(fmtNum(rep.classAttendance)) + "%"}</span>
             </div>
+            ${
+              attSum
+                ? `<div class="fp-h-bar-row">
+                    <span class="fp-h-bar-lbl" style="width:92px">+ Lic. Méd.</span>
+                    <span class="fp-h-bar-track"><span class="fp-h-bar-fill is-ok" style="width:${Math.min(100, attSum.pct_with_medical)}%"></span></span>
+                    <span class="fp-h-bar-val">${esc(fmtNum(attSum.pct_with_medical, 1))}%</span>
+                  </div>
+                  <div class="fp-h-bar-row">
+                    <span class="fp-h-bar-lbl" style="width:92px">+ Justificados</span>
+                    <span class="fp-h-bar-track"><span class="fp-h-bar-fill is-ok" style="width:${Math.min(100, attSum.pct_with_justified)}%"></span></span>
+                    <span class="fp-h-bar-val">${esc(fmtNum(attSum.pct_with_justified, 1))}%</span>
+                  </div>`
+                : ""
+            }
           </div>
         </div>
       </article>
@@ -793,7 +870,7 @@ function renderResumen(rep: ReportData, st: StatsData, details: DetailsPayload |
                   <div class="fp-sub">${tardies?.students_tardy ? `Atrasados: ${esc(tardies.students_tardy)}` : "Estudiantes en alerta"}</div>
                 </div>
               </div>`
-            : `<p class="fp-sub" style="margin:0">Usa <strong>Sincronizar rápido (CDP)</strong> para cargar atrasos, riesgo de repitencia, notas por asignatura y anotaciones individuales.</p>`
+            : `<p class="fp-sub" style="margin:0">Usa <strong>Sincronizar rápido (CDP)</strong> para cargar atrasos, riesgo de repitencia, notas por asignatura y justificaciones.</p>`
         }
         <div class="fp-dual-bars">
           <div class="fp-h-bar-row">
@@ -823,6 +900,190 @@ function renderResumen(rep: ReportData, st: StatsData, details: DetailsPayload |
           <li><strong>Cierre por audiencia</strong> · Cobertura (Interno) / Acompañamiento (Apoderados)</li>
         </ol>
       </article>
+    </div>
+  `;
+}
+
+function renderAsistenciaTab(rep: ReportData, details: DetailsPayload | null | undefined): string {
+  const attSum = details?.attendance_summary;
+  const students = details?.students_detail || [];
+  if (!attSum) {
+    return `
+      <section class="fp-panel fp-stack">
+        <h2 class="fp-panel-title" style="margin:0">Análisis de Asistencia, Licencias Médicas y Días Justificados</h2>
+        <p class="fp-sub" style="margin:0">Para calcular los porcentajes contando licencias médicas y días justificados, presiona <strong>Sincronizar rápido</strong> (descarga automáticamente el <em>Detalle de inasistencias</em> de Lirmi junto con la asistencia oficial del período seleccionado).</p>
+      </section>
+    `;
+  }
+
+  const q = state.attSearch.trim().toLowerCase();
+  const filtered = students.filter((s) => {
+    if (q && !s.name.toLowerCase().includes(q)) return false;
+    if (state.attFilter === "med" && (s.medical_leaves || 0) <= 0) return false;
+    if (state.attFilter === "just" && (s.justified_days || 0) <= 0) return false;
+    if (state.attFilter === "low85" && (s.attendance === null || s.attendance >= 85)) return false;
+    if (
+      state.attFilter === "rescued85" &&
+      !(s.attendance !== null && s.attendance < 85 && (s.attendance_with_justified ?? 0) >= 85)
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  const absRecs = attSum.absence_records.filter((r) => !q || r.student.toLowerCase().includes(q) || r.motivo.toLowerCase().includes(q));
+  const maxMot = Math.max(1, ...attSum.motives_breakdown.map((m) => m.count));
+
+  return `
+    <div class="fp-stack">
+      <section class="fp-kpi-4">
+        <article class="fp-panel">
+          <div class="fp-stat-lbl">Asistencia oficial (real)</div>
+          <div class="fp-stat-hero-val" style="margin:4px 0">${esc(fmtNum(attSum.pct_official, 1))}%</div>
+          <div class="fp-stat-sub">${attSum.total_attended_days} asist. / ${attSum.total_student_days} días-est. · Base ${attSum.class_working_days ?? "—"} D.T.</div>
+        </article>
+        <article class="fp-panel" style="border-color:var(--fp-success)">
+          <div class="fp-stat-lbl">Contando licencias médicas</div>
+          <div class="fp-stat-hero-val fp-pct-up" style="margin:4px 0">${esc(fmtNum(attSum.pct_with_medical, 1))}%</div>
+          <div class="fp-stat-sub">+${esc(fmtNum(attSum.gain_medical, 1))} pts · ${attSum.total_medical_leaves} días con licencia médica</div>
+        </article>
+        <article class="fp-panel" style="border-color:var(--fp-ink)">
+          <div class="fp-stat-lbl">Contando todos los justificados</div>
+          <div class="fp-stat-hero-val" style="margin:4px 0">${esc(fmtNum(attSum.pct_with_justified, 1))}%</div>
+          <div class="fp-stat-sub">+${esc(fmtNum(attSum.gain_justified, 1))} pts · ${attSum.total_justified} días justificados totales</div>
+        </article>
+        <article class="fp-panel">
+          <div class="fp-stat-lbl">Inasistencias sin justificar</div>
+          <div class="fp-stat-hero-val fp-pct-low" style="margin:4px 0">${attSum.total_unjustified}</div>
+          <div class="fp-stat-sub">De ${attSum.total_absences} inasistencias totales (${rep.period})</div>
+        </article>
+      </section>
+
+      <section class="fp-panel fp-stack">
+        <div class="fp-chart-head">
+          <h2 class="fp-panel-title" style="margin:0">Desglose de Inasistencias por Motivo</h2>
+          <span class="fp-pill fp-pill-navy">${attSum.total_absences} días ausentes en total</span>
+        </div>
+        <div class="fp-dual-bars">
+          ${attSum.motives_breakdown
+            .map((m) => {
+              const w = Math.round((m.count / maxMot) * 100);
+              const isUnjust = m.motivo.toLowerCase().includes("sin justificar");
+              const isLic = m.motivo.toLowerCase().includes("licencia");
+              return `
+                <div class="fp-h-bar-row">
+                  <span class="fp-h-bar-lbl" style="width:210px">${esc(m.motivo)}</span>
+                  <span class="fp-h-bar-track"><span class="fp-h-bar-fill ${isLic ? "is-ok" : isUnjust ? "" : "is-navy"}" style="width:${w}%;${isUnjust ? "background:var(--fp-coral)" : ""}"></span></span>
+                  <span class="fp-h-bar-val" style="width:70px">${m.count} d</span>
+                </div>`;
+            })
+            .join("")}
+        </div>
+      </section>
+
+      <section class="fp-panel fp-stack">
+        <div class="fp-chart-head">
+          <div>
+            <h2 class="fp-panel-title" style="margin:0">Simulación por Estudiante: Real vs Licencias Médicas vs Todos los Justificados (${filtered.length}/${students.length})</h2>
+            <div class="fp-sub">Calculado sobre días trabajados reales (D.T. base ${attSum.class_working_days ?? "—"}). Útil para evaluar repitencia por asistencia (&lt;85%).</div>
+          </div>
+        </div>
+
+        <div class="fp-toolbar">
+          <input id="inpSearchAtt" class="fp-input" value="${esc(state.attSearch)}" placeholder="Buscar estudiante o motivo..." />
+          <div class="fp-filter-pills">
+            ${(
+              [
+                ["all", "Todos"],
+                ["med", "Con licencias"],
+                ["just", "Con justificados"],
+                ["low85", "Oficial <85%"],
+                ["rescued85", "Sube a ≥85% justif."],
+              ] as [typeof state.attFilter, string][]
+            )
+              .map(
+                ([k, lbl]) =>
+                  `<button type="button" class="fp-tab ${state.attFilter === k ? "is-active" : ""}" data-att-filter="${k}">${lbl}</button>`
+              )
+              .join("")}
+          </div>
+        </div>
+
+        <div class="fp-table-wrap">
+          <table class="fp-table">
+            <thead>
+              <tr>
+                <th class="fp-center" style="width:42px">N°</th>
+                <th>Estudiante</th>
+                <th class="fp-right" style="width:58px">D.T.</th>
+                <th class="fp-right" style="width:64px">Asist.</th>
+                <th class="fp-right" style="width:64px">Inas.</th>
+                <th class="fp-right" style="width:72px">Lic. Méd.</th>
+                <th class="fp-right" style="width:72px">Just. Tot.</th>
+                <th class="fp-right" style="width:82px">% Oficial</th>
+                <th class="fp-right" style="width:94px">% + Lic. Méd.</th>
+                <th class="fp-right" style="width:92px">% + Justif.</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                filtered.length
+                  ? filtered
+                      .map((s) => {
+                        const off = s.attendance;
+                        const med = s.attendance_with_medical ?? off;
+                        const jus = s.attendance_with_justified ?? off;
+                        const offLow = off !== null && off < 85;
+                        const medUp = off !== null && med !== null && med > off;
+                        const jusUp = off !== null && jus !== null && jus > off;
+                        return `
+                          <tr>
+                            <td class="fp-center fp-muted">${s.n_lista ?? "—"}</td>
+                            <td><strong>${esc(s.name)}</strong></td>
+                            <td class="fp-right fp-num fp-muted">${s.working_days ?? "—"}</td>
+                            <td class="fp-right fp-num">${s.attended_days ?? "—"}</td>
+                            <td class="fp-right fp-num">${s.absences ?? 0}</td>
+                            <td class="fp-right fp-num">${(s.medical_leaves ?? 0) > 0 ? `<span class="fp-badge fp-badge-pos">${s.medical_leaves}</span>` : `<span class="fp-muted">0</span>`}</td>
+                            <td class="fp-right fp-num">${(s.justified_days ?? 0) > 0 ? `<span class="fp-badge fp-badge-obs">${s.justified_days}</span>` : `<span class="fp-muted">0</span>`}</td>
+                            <td class="fp-right fp-num ${offLow ? "fp-pct-low" : ""}">${off === null ? "—" : esc(fmtNum(off, 0)) + "%"}</td>
+                            <td class="fp-right fp-num ${medUp ? "fp-pct-up" : ""}">${med === null ? "—" : esc(fmtNum(med, 1)) + "%"}</td>
+                            <td class="fp-right fp-num ${jusUp ? "fp-pct-up" : ""}">${jus === null ? "—" : esc(fmtNum(jus, 1)) + "%"}</td>
+                          </tr>`;
+                      })
+                      .join("")
+                  : `<tr><td colspan="10" class="fp-center fp-muted" style="padding:18px">Sin estudiantes en este filtro.</td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="fp-panel fp-stack">
+        <div class="fp-chart-head">
+          <h2 class="fp-panel-title" style="margin:0">Detalle Diario de Inasistencias y Justificaciones (${absRecs.length})</h2>
+          <span class="fp-sub">Filtrado con el buscador superior</span>
+        </div>
+        <div class="fp-rec-list" style="max-height:320px">
+          ${
+            absRecs.slice(0, 150).map((r) => {
+              const badge =
+                r.is_medical_leave === "1"
+                  ? `<span class="fp-badge fp-badge-pos">${esc(r.motivo)}</span>`
+                  : r.is_justified === "1"
+                  ? `<span class="fp-badge fp-badge-obs">${esc(r.motivo)}</span>`
+                  : `<span class="fp-badge fp-badge-neg">Sin justificar</span>`;
+              return `
+                <div class="fp-rec-card">
+                  <div class="fp-rec-head">
+                    <div>${badge} <strong>${esc(r.student)}</strong></div>
+                    <span class="fp-rec-meta">${esc(r.date)}${r.justified_by ? ` · Justificado por: ${esc(r.justified_by)}` : ""}</span>
+                  </div>
+                </div>`;
+            }).join("") || `<div class="fp-muted">Sin inasistencias en el filtro actual.</div>`
+          }
+          ${absRecs.length > 150 ? `<div class="fp-sub">Mostrando los 150 registros más recientes de ${absRecs.length}. Usa el buscador para filtrar un estudiante específico.</div>` : ""}
+        </div>
+      </section>
     </div>
   `;
 }
@@ -859,12 +1120,9 @@ function renderEstudiantes(rep: ReportData, details: DetailsPayload | null | und
     return true;
   });
 
-  const selected =
-    list.find((s) => s.name === state.selectedStudentName) || null;
+  const selected = list.find((s) => s.name === state.selectedStudentName) || null;
   const studentRecs = selected
-    ? (details?.annotations_records || []).filter(
-        (r) => r.student.toLowerCase() === selected.name.toLowerCase()
-      )
+    ? (details?.annotations_records || []).filter((r) => r.student.toLowerCase() === selected.name.toLowerCase())
     : [];
 
   return `
@@ -946,9 +1204,10 @@ function renderEstudiantes(rep: ReportData, details: DetailsPayload | null | und
                 <div>
                   <h3 class="fp-panel-title" style="margin:0">${esc(selected.name)}</h3>
                   <div class="fp-sub">
-                    Promedio: <strong>${esc(fmtNum(selected.grade, 1))}</strong> ·
+                    Promedio: <strong>${esc(fmtNum(selected.grade, 1))}</strong>
+                    ${selected.grade_s1 || selected.grade_s2 ? ` (1°S: ${esc(fmtNum(selected.grade_s1, 1))} · 2°S: ${esc(fmtNum(selected.grade_s2, 1))})` : ""} ·
                     Asistencia: <strong>${selected.attendance === null ? "—" : esc(fmtNum(selected.attendance, 0)) + "%"}</strong>
-                    ${selected.attendance_status ? ` (${esc(selected.attendance_status)})` : ""} ·
+                    ${selected.attendance_with_justified != null ? ` (+Justif: <strong>${esc(fmtNum(selected.attendance_with_justified, 1))}%</strong>)` : ""} ·
                     Atrasos: <strong>${selected.tardies}</strong> (${esc(selected.tardies_time || "0 min")})
                   </div>
                 </div>
@@ -1390,10 +1649,7 @@ function render(): void {
           </label>
           <label class="fp-field">
             <span>Período</span>
-            <select id="selSyncPeriod" class="fp-select">
-              <option value="Primer semestre 2026" ${state.syncPeriod === "Primer semestre 2026" ? "selected" : ""}>1° Semestre 2026</option>
-              <option value="Segundo semestre 2026" ${state.syncPeriod === "Segundo semestre 2026" ? "selected" : ""}>2° Semestre 2026</option>
-            </select>
+            <select id="selSyncPeriod" class="fp-select">${renderPeriodOptions(state.syncPeriod)}</select>
           </label>
           <div class="fp-inline-form">
             <label class="fp-field" style="flex:1">
@@ -1467,6 +1723,7 @@ function render(): void {
   } else {
     mainHtml = renderSummaryStrip(rep, st, details);
     if (state.tab === "resumen") mainHtml += renderResumen(rep, st, details);
+    else if (state.tab === "asistencia") mainHtml += renderAsistenciaTab(rep, details);
     else if (state.tab === "estudiantes") mainHtml += renderEstudiantes(rep, details);
     else if (state.tab === "anotaciones") mainHtml += renderAnotaciones(details);
     else if (state.tab === "atrasos") mainHtml += renderAtrasosYRiesgo(details);
@@ -1516,6 +1773,7 @@ function render(): void {
               ${(
                 [
                   ["resumen", "Resumen"],
+                  ["asistencia", "Asistencia"],
                   ["estudiantes", `Estudiantes (${st?.total_students ?? 0})`],
                   ["anotaciones", `Anotaciones${annCount ? ` (${annCount})` : ""}`],
                   ["atrasos", `Atrasos y Riesgo${riskCount ? ` (${riskCount})` : ""}`],
@@ -1603,9 +1861,13 @@ function bindEvents(): void {
   });
   document.getElementById("selSyncPeriod")?.addEventListener("change", (e) => {
     state.syncPeriod = (e.target as HTMLSelectElement).value;
-    state.syncStartDate = defaultStartForPeriod(state.syncPeriod, state.syncCutoff);
+    const d = defaultDatesForPeriod(state.syncPeriod, state.syncCutoff);
+    state.syncStartDate = d.start;
+    state.syncCutoff = d.cutoff;
     const inpStart = document.getElementById("inpSyncStart") as HTMLInputElement | null;
-    if (inpStart) inpStart.value = state.syncStartDate;
+    const inpCut = document.getElementById("inpSyncCutoff") as HTMLInputElement | null;
+    if (inpStart) inpStart.value = d.start;
+    if (inpCut) inpCut.value = d.cutoff;
   });
   document.getElementById("inpSyncStart")?.addEventListener("input", (e) => {
     state.syncStartDate = (e.target as HTMLInputElement).value;
@@ -1627,9 +1889,13 @@ function bindEvents(): void {
   });
   document.getElementById("selOnboardPeriod")?.addEventListener("change", (e) => {
     state.syncPeriod = (e.target as HTMLSelectElement).value;
-    state.syncStartDate = defaultStartForPeriod(state.syncPeriod, state.syncCutoff);
+    const d = defaultDatesForPeriod(state.syncPeriod, state.syncCutoff);
+    state.syncStartDate = d.start;
+    state.syncCutoff = d.cutoff;
     const inpStart = document.getElementById("inpOnboardStart") as HTMLInputElement | null;
-    if (inpStart) inpStart.value = state.syncStartDate;
+    const inpCut = document.getElementById("inpOnboardCutoff") as HTMLInputElement | null;
+    if (inpStart) inpStart.value = d.start;
+    if (inpCut) inpCut.value = d.cutoff;
   });
   document.getElementById("inpOnboardStart")?.addEventListener("input", (e) => {
     state.syncStartDate = (e.target as HTMLInputElement).value;
@@ -1674,6 +1940,17 @@ function bindEvents(): void {
     btn.addEventListener("click", () => {
       state.tab = (btn.dataset.goTab as TabKey) || "resumen";
       state.openPopover = null;
+      render();
+    });
+  });
+
+  // Asistencia tab controls
+  keepFocusInput("inpSearchAtt", (val) => {
+    state.attSearch = val;
+  });
+  document.querySelectorAll<HTMLElement>("[data-att-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.attFilter = (btn.dataset.attFilter as typeof state.attFilter) || "all";
       render();
     });
   });

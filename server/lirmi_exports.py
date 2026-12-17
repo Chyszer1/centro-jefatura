@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import csv
 from datetime import datetime
 import os
@@ -54,7 +55,6 @@ def _course_matches(candidate: Any, target: str) -> bool:
         return False
     if c_norm == t_norm:
         return True
-    # Match e.g. "6o basico a" vs "6 basico a" or "6 basico"
     c_compact = re.sub(r"\b(\d+)\s*[o°º]?\b", r"\1", norm_text(candidate))
     t_compact = re.sub(r"\b(\d+)\s*[o°º]?\b", r"\1", norm_text(target))
     if c_compact == t_compact:
@@ -204,12 +204,12 @@ def _parse_annotations_rows(rows: list[list[Any]], header_idx: int, headers: lis
 
 
 # ---------------------------------------------------------------------------
-# Dedicated Lirmi official Excel parsers (Calificaciones, Asistencia, Registros, Atrasos, Repitencia)
+# Dedicated Lirmi official Excel parsers
 # ---------------------------------------------------------------------------
 
 
 def parse_calificaciones_xlsx(path: str) -> dict[str, Any]:
-    """Parse Lirmi's Registro_calificaciones_<curso>_<PERIODO>.xlsx (Calificaciones sheet)."""
+    """Parse Lirmi's Registro_calificaciones_<curso>_{PRIMER,SEGUNDO,anual}.xlsx."""
     wb = openpyxl.load_workbook(path, data_only=True)
     try:
         sheet_name = "Calificaciones" if "Calificaciones" in wb.sheetnames else wb.sheetnames[0]
@@ -247,34 +247,83 @@ def parse_calificaciones_xlsx(path: str) -> dict[str, Any]:
         if hdr_row_idx is None:
             raise ValueError("No se encontró la cabecera de estudiantes en la planilla de calificaciones.")
 
-        subj_row_idx = max(1, hdr_row_idx - 1)
+        # Collect subject titles from the 1 or 2 rows above hdr_row_idx (Annual has row 14=subject, row 15=semester/Promedios)
         merged_map: dict[int, str] = {}
-        for mrange in ws.merged_cells.ranges:
-            if mrange.min_row <= subj_row_idx <= mrange.max_row:
-                lbl = str(ws.cell(mrange.min_row, mrange.min_col).value or "").strip()
-                if lbl:
-                    for col_i in range(mrange.min_col, mrange.max_col + 1):
-                        merged_map[col_i] = lbl
+        candidate_rows = [r for r in (hdr_row_idx - 2, hdr_row_idx - 1) if r >= 1]
+        for sr in candidate_rows:
+            for mrange in ws.merged_cells.ranges:
+                if mrange.min_row <= sr <= mrange.max_row:
+                    lbl = str(ws.cell(mrange.min_row, mrange.min_col).value or "").strip()
+                    if lbl and not re.match(r"^(PRIMER|SEGUNDO|TERCER|PROMEDIOS)", lbl, re.I):
+                        for col_i in range(mrange.min_col, mrange.max_col + 1):
+                            merged_map.setdefault(col_i, lbl)
+            for col_i in range(4, ws.max_column + 1):
+                lbl = str(ws.cell(sr, col_i).value or "").strip()
+                if lbl and not re.match(r"^(PRIMER|SEGUNDO|TERCER|PROMEDIOS)", lbl, re.I):
+                    merged_map.setdefault(col_i, lbl)
 
-        # Identify summary columns (X1, X2, X3, XF, Promedio)
-        x_cols: list[tuple[int, str]] = []
+        x_cols: list[tuple[int, str, str]] = []
         for col_i in range(4, ws.max_column + 1):
             h_val = str(ws.cell(hdr_row_idx, col_i).value or "").strip().upper()
             if h_val in ("X1", "X2", "X3", "XF", "PROM", "PROMEDIO") or re.match(r"^X\d+$", h_val):
-                subj_lbl = merged_map.get(col_i) or str(ws.cell(subj_row_idx, col_i).value or "").strip()
-                x_cols.append((col_i, subj_lbl))
+                subj_lbl = merged_map.get(col_i, "")
+                x_cols.append((col_i, h_val, subj_lbl))
 
         if not x_cols:
-            raise ValueError("No se detectaron columnas de promedio (X1/X2) en la planilla de calificaciones.")
+            raise ValueError("No se detectaron columnas de promedio (X1/X2/XF) en la planilla de calificaciones.")
 
-        # Last X column with no subject header (or last overall X column) is the student semester average
+        is_annual = any(h == "XF" for _, h, _ in x_cols) or "anual" in norm_text(period)
+
         overall_col: int | None = None
+        overall_s1_col: int | None = None
+        overall_s2_col: int | None = None
         subject_cols: list[tuple[int, str]] = []
-        for idx, (col_i, subj_lbl) in enumerate(x_cols):
-            if idx == len(x_cols) - 1 and not subj_lbl:
-                overall_col = col_i
-            elif subj_lbl:
-                subject_cols.append((col_i, subj_lbl))
+
+        if is_annual:
+            # In Annual Excel, last triplet belongs to "Promedio estudiante" (X1, X2, XF)
+            # and each subject has X1, X2, XF (we pick XF for each subject!)
+            prom_est_cols = [(c, h) for c, h, lbl in x_cols if "promedio estudiante" in norm_text(lbl)]
+            if prom_est_cols:
+                for c, h in prom_est_cols:
+                    if h == "X1":
+                        overall_s1_col = c
+                    elif h == "X2":
+                        overall_s2_col = c
+                    elif h == "XF":
+                        overall_col = c
+            else:
+                xf_all = [(c, lbl) for c, h, lbl in x_cols if h == "XF"]
+                if xf_all:
+                    overall_col = xf_all[-1][0]
+                if len(x_cols) >= 3 and x_cols[-1][1] == "XF":
+                    overall_s1_col = x_cols[-3][0]
+                    overall_s2_col = x_cols[-2][0]
+
+            # Note: In Annual Excel, sometimes the subject right before Orientación (Religión)
+            # wasn't merged across X1..XF so lbl can be empty on X1/X2/XF; propagate merged subject or keep only XF
+            seen_subj: set[str] = set()
+            last_nonempty_lbl = ""
+            for col_i, h_val, lbl in x_cols:
+                if "promedio estudiante" in norm_text(lbl):
+                    continue
+                if overall_col is not None and col_i >= overall_col - 2 and not lbl:
+                    continue
+                if lbl:
+                    last_nonempty_lbl = lbl
+                if h_val == "XF":
+                    eff_lbl = lbl or last_nonempty_lbl
+                    if eff_lbl and eff_lbl not in seen_subj:
+                        seen_subj.add(eff_lbl)
+                        subject_cols.append((col_i, eff_lbl))
+        else:
+            for idx, (col_i, _, subj_lbl) in enumerate(x_cols):
+                if idx == len(x_cols) - 1 and not subj_lbl:
+                    overall_col = col_i
+                elif subj_lbl:
+                    subject_cols.append((col_i, subj_lbl))
+            if overall_col is None:
+                overall_col = x_cols[-1][0]
+
         if overall_col is None:
             overall_col = x_cols[-1][0]
 
@@ -293,12 +342,14 @@ def parse_calificaciones_xlsx(path: str) -> dict[str, Any]:
 
             is_strike = bool(cell_name.font and cell_name.font.strike)
             font_rgb = str(getattr(getattr(cell_name.font, "color", None), "rgb", "") or "").upper()
-            is_red_withdrawn = font_rgb.endswith("FF0000") and is_strike
-            if is_strike or is_red_withdrawn:
+            if is_strike or (font_rgb.endswith("FF0000") and is_strike):
                 withdrawn.append(raw_name)
                 continue
 
             overall_grade = _parse_number(ws.cell(r, overall_col).value, 1.0, 7.0)
+            s1_grade = _parse_number(ws.cell(r, overall_s1_col).value, 1.0, 7.0) if overall_s1_col else None
+            s2_grade = _parse_number(ws.cell(r, overall_s2_col).value, 1.0, 7.0) if overall_s2_col else None
+
             subj_grades: dict[str, float | str | None] = {}
             for col_i, subj_lbl in subject_cols:
                 raw_v = ws.cell(r, col_i).value
@@ -315,6 +366,8 @@ def parse_calificaciones_xlsx(path: str) -> dict[str, Any]:
                     "n_lista": int(n_val),
                     "name": raw_name,
                     "grade": overall_grade,
+                    "grade_s1": s1_grade,
+                    "grade_s2": s2_grade,
                     "subjects": subj_grades,
                 }
             )
@@ -323,6 +376,7 @@ def parse_calificaciones_xlsx(path: str) -> dict[str, Any]:
             "course_name": course_name,
             "period": period,
             "cutoff": cutoff,
+            "is_annual": is_annual,
             "class_grade": class_grade,
             "subjects": subjects_clean,
             "students": students,
@@ -377,6 +431,132 @@ def parse_asistencia_estudiantes_xlsx(path: str) -> dict[str, dict[str, Any]]:
         out[norm_name(raw_name)] = entry
         out[name_token_key(raw_name)] = entry
     return out
+
+
+def parse_detalle_inasistencias_xlsx(path: str, course_name: str = "") -> dict[str, Any]:
+    """Parse Lirmi's Detalle_inasistencias.xlsx (one row per student absence day)."""
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        rows_iter = ws.iter_rows(values_only=True)
+        header_raw = next(rows_iter, ())
+        headers = [norm_text(c) for c in header_raw]
+        i_cur = _col_index(headers, ("curso",), ("curso",))
+        i_pat = _col_index(headers, ("apellido paterno",), ("paterno",))
+        i_mat = _col_index(headers, ("apellido materno",), ("materno",))
+        i_nom = _col_index(headers, ("nombres", "nombre"), ("nombre",))
+        i_fec = _col_index(headers, ("fecha de inasistencia", "fecha"), ("fecha",))
+        i_mot = _col_index(headers, ("motivo justificacion", "motivo"), ("motivo",))
+        i_jus = _col_index(headers, ("justificado por",), ("justificado",))
+
+        by_student: dict[str, dict[str, int]] = {}
+        motives_counter: Counter[str] = Counter()
+        records: list[dict[str, str]] = []
+
+        for r in rows_iter:
+            if not r or not any(r):
+                continue
+            if course_name and i_cur is not None and i_cur < len(r) and not _course_matches(r[i_cur], course_name):
+                continue
+            pat = str(r[i_pat] or "").strip() if (i_pat is not None and i_pat < len(r)) else ""
+            mat = str(r[i_mat] or "").strip() if (i_mat is not None and i_mat < len(r)) else ""
+            nom = str(r[i_nom] or "").strip() if (i_nom is not None and i_nom < len(r)) else ""
+            full_name = " ".join(p for p in (pat, mat, nom) if p).strip()
+            if not full_name:
+                continue
+
+            fec = str(r[i_fec] or "").strip() if (i_fec is not None and i_fec < len(r)) else ""
+            mot = str(r[i_mot] or "").strip() if (i_mot is not None and i_mot < len(r)) else ""
+            jus_by = str(r[i_jus] or "").strip() if (i_jus is not None and i_jus < len(r)) else ""
+
+            mot_norm = norm_text(mot)
+            is_just = bool(mot)
+            is_med_lic = "licencia" in mot_norm
+            is_med_cita = "cita" in mot_norm or "control medico" in mot_norm
+
+            motives_counter[mot or "Sin justificar"] += 1
+
+            for k in (norm_name(full_name), name_token_key(full_name)):
+                bucket = by_student.setdefault(
+                    k,
+                    {
+                        "absences": 0,
+                        "medical_leaves": 0,
+                        "medical_appts": 0,
+                        "justified_other": 0,
+                        "justified_total": 0,
+                        "unjustified": 0,
+                    },
+                )
+                bucket["absences"] += 1
+                if is_just:
+                    bucket["justified_total"] += 1
+                    if is_med_lic:
+                        bucket["medical_leaves"] += 1
+                    elif is_med_cita:
+                        bucket["medical_appts"] += 1
+                    else:
+                        bucket["justified_other"] += 1
+                else:
+                    bucket["unjustified"] += 1
+
+            records.append(
+                {
+                    "student": full_name,
+                    "date": fec,
+                    "motivo": mot or "Sin justificar",
+                    "justified_by": jus_by,
+                    "is_justified": "1" if is_just else "0",
+                    "is_medical_leave": "1" if is_med_lic else "0",
+                }
+            )
+
+        records.sort(key=lambda x: x.get("date", ""), reverse=True)
+        return {
+            "by_student": by_student,
+            "motives_breakdown": [{"motivo": m, "count": c} for m, c in motives_counter.most_common()],
+            "records": records,
+        }
+    finally:
+        wb.close()
+
+
+def _infer_working_days(
+    students_att_abs: list[tuple[float | None, int]],
+) -> int | None:
+    """Infer exact class working days (D.T.) via majority vote from (official_pct, total_absences)."""
+    votes: Counter[int] = Counter()
+    for pct, inas in students_att_abs:
+        if pct is None or inas <= 0 or pct <= 0 or pct >= 100:
+            continue
+        for dt in range(inas + 1, 240):
+            if round(100.0 * (dt - inas) / dt) == round(pct):
+                votes[dt] += 1
+    if not votes:
+        return None
+    return votes.most_common(1)[0][0]
+
+
+def _resolve_student_dt(pct: float | None, inas: int, class_dt: int | None) -> int | None:
+    if class_dt is None:
+        return None
+    if pct is None:
+        return class_dt if inas <= class_dt else inas
+    if inas == 0:
+        return class_dt
+    if inas < class_dt and abs(round(100.0 * (class_dt - inas) / class_dt) - round(pct)) <= 1:
+        # Exact match with class_dt is preferred
+        if round(100.0 * (class_dt - inas) / class_dt) == round(pct):
+            return class_dt
+    # Late enrollee or shorter enrollment window
+    candidates = [
+        dt
+        for dt in range(max(1, inas), class_dt + 1)
+        if round(100.0 * (dt - inas) / dt) == round(pct)
+    ]
+    if candidates:
+        return max(candidates)
+    return max(class_dt, inas)
 
 
 def parse_registros_cursos_xlsx(path: str, course_name: str) -> dict[str, Any]:
@@ -601,7 +781,6 @@ def parse_riesgo_repitencia_xlsx(path: str) -> dict[str, Any]:
     i_att = _col_index(headers, ("% de asistencia", "asistencia"), ("asistencia",))
     i_pro = _col_index(headers, ("promedio general", "promedio"), ("promedio",))
     i_ale = _col_index(headers, ("alerta",), ("alerta",))
-    # Note: Lirmi's Excel sometimes puts attendance % under "Nota" (col index 3) when "Asistencia" alert is used
     for row in rows[h_idx + 1 :]:
         if i_est >= len(row):
             continue
@@ -609,9 +788,7 @@ def parse_riesgo_repitencia_xlsx(path: str) -> dict[str, Any]:
         if not raw_name:
             continue
         ins_raw = str(row[i_ins] or "-").strip() if (i_ins is not None and i_ins < len(row)) else "-"
-        att_val = None
-        if i_att is not None and i_att < len(row):
-            att_val = _parse_number(row[i_att], 0.0, 100.0)
+        att_val = _parse_number(row[i_att], 0.0, 100.0) if (i_att is not None and i_att < len(row)) else None
         if att_val is None and len(row) > 3:
             att_val = _parse_number(row[3], 0.0, 100.0)
         avg_val = _parse_number(row[i_pro], 1.0, 7.0) if (i_pro is not None and i_pro < len(row)) else None
@@ -644,6 +821,7 @@ def build_jefatura_bundle(
     calificaciones_path: str | None = None,
     asistencia_cursos_path: str | None = None,
     asistencia_estudiantes_path: str | None = None,
+    detalle_inasistencias_path: str | None = None,
     registros_cursos_path: str | None = None,
     atrasos_cursos_path: str | None = None,
     atrasos_estudiantes_path: str | None = None,
@@ -678,6 +856,12 @@ def build_jefatura_bundle(
     if not att_students:
         warnings.append("No se obtuvo la planilla de asistencia por estudiante.")
 
+    inas_detail = (
+        parse_detalle_inasistencias_xlsx(detalle_inasistencias_path, resolved_course)
+        if (detalle_inasistencias_path and os.path.isfile(detalle_inasistencias_path))
+        else None
+    )
+
     reg = (
         parse_registros_cursos_xlsx(registros_cursos_path, resolved_course)
         if (registros_cursos_path and os.path.isfile(registros_cursos_path))
@@ -702,9 +886,6 @@ def build_jefatura_bundle(
         else {"items": [], "by_student": {}}
     )
 
-    students_ppt: list[dict[str, Any]] = []
-    students_detail: list[dict[str, Any]] = []
-
     base_students = calif["students"] if calif else []
     if not base_students and att_students:
         seen_names: set[str] = set()
@@ -715,11 +896,59 @@ def build_jefatura_bundle(
             seen_names.add(nk)
             base_students.append({"n_lista": len(base_students) + 1, "name": entry["name"], "grade": None, "subjects": {}})
 
+    # Infer working days (D.T.) if we have Detalle_inasistencias + student attendance %
+    class_dt: int | None = None
+    if inas_detail and base_students:
+        pairs: list[tuple[float | None, int]] = []
+        for st in base_students:
+            att_info = _lookup_student(att_students, st["name"]) or {}
+            abs_info = _lookup_student(inas_detail["by_student"], st["name"]) or {}
+            pairs.append((att_info.get("attendance"), abs_info.get("absences", 0)))
+        class_dt = _infer_working_days(pairs)
+
+    students_ppt: list[dict[str, Any]] = []
+    students_detail: list[dict[str, Any]] = []
+
+    sum_dt = 0
+    sum_att_days = 0
+    sum_abs = 0
+    sum_med_leaves = 0
+    sum_med_appts = 0
+    sum_just_total = 0
+    sum_unjust = 0
+
     for st in base_students:
         sname = st["name"]
         att_info = _lookup_student(att_students, sname) or {}
         att_val = att_info.get("attendance")
         att_status = att_info.get("status", "")
+
+        abs_info = (_lookup_student(inas_detail["by_student"], sname) if inas_detail else None) or {
+            "absences": 0,
+            "medical_leaves": 0,
+            "medical_appts": 0,
+            "justified_other": 0,
+            "justified_total": 0,
+            "unjustified": 0,
+        }
+        inas_n = abs_info["absences"]
+        dt_st = _resolve_student_dt(att_val, inas_n, class_dt) if inas_detail else None
+        att_days = max(0, dt_st - inas_n) if dt_st is not None else None
+
+        att_with_med: float | None = None
+        att_with_just: float | None = None
+        if dt_st and dt_st > 0 and att_days is not None:
+            med_recovered = min(dt_st, att_days + abs_info["medical_leaves"])
+            just_recovered = min(dt_st, att_days + abs_info["justified_total"])
+            att_with_med = round(100.0 * med_recovered / dt_st, 1)
+            att_with_just = round(100.0 * just_recovered / dt_st, 1)
+            sum_dt += dt_st
+            sum_att_days += att_days
+            sum_abs += inas_n
+            sum_med_leaves += abs_info["medical_leaves"]
+            sum_med_appts += abs_info["medical_appts"]
+            sum_just_total += abs_info["justified_total"]
+            sum_unjust += abs_info["unjustified"]
 
         ann_counts = (_lookup_student(reg["by_student"], sname) if reg else None) or {
             "total": 0,
@@ -748,8 +977,19 @@ def build_jefatura_bundle(
                 "n_lista": st.get("n_lista"),
                 "name": sname,
                 "grade": st["grade"],
+                "grade_s1": st.get("grade_s1"),
+                "grade_s2": st.get("grade_s2"),
                 "attendance": att_val,
                 "attendance_status": att_status,
+                "working_days": dt_st,
+                "attended_days": att_days,
+                "absences": inas_n,
+                "medical_leaves": abs_info["medical_leaves"],
+                "medical_appts": abs_info["medical_appts"],
+                "justified_days": abs_info["justified_total"],
+                "unjustified_days": abs_info["unjustified"],
+                "attendance_with_medical": att_with_med,
+                "attendance_with_justified": att_with_just,
                 "subjects": st.get("subjects", {}),
                 "positive": ann_counts["positive"],
                 "negative": ann_counts["negative"],
@@ -784,15 +1024,42 @@ def build_jefatura_bundle(
         "daily_avg_label": atr_est["summary"].get("daily_avg_label", ""),
     }
 
+    attendance_summary: dict[str, Any] | None = None
+    if inas_detail and sum_dt > 0:
+        calc_official = round(100.0 * sum_att_days / sum_dt, 1)
+        pct_official = class_att if class_att is not None else calc_official
+        pct_with_med = round(min(100.0, 100.0 * (sum_att_days + sum_med_leaves) / sum_dt), 1)
+        pct_with_just = round(min(100.0, 100.0 * (sum_att_days + sum_just_total) / sum_dt), 1)
+        attendance_summary = {
+            "class_working_days": class_dt,
+            "total_student_days": sum_dt,
+            "total_attended_days": sum_att_days,
+            "total_absences": sum_abs,
+            "total_medical_leaves": sum_med_leaves,
+            "total_medical_appts": sum_med_appts,
+            "total_justified": sum_just_total,
+            "total_unjustified": sum_unjust,
+            "pct_official": pct_official,
+            "pct_calculated_official": calc_official,
+            "pct_with_medical": pct_with_med,
+            "pct_with_justified": pct_with_just,
+            "gain_medical": round(pct_with_med - pct_official, 1),
+            "gain_justified": round(pct_with_just - pct_official, 1),
+            "motives_breakdown": inas_detail["motives_breakdown"],
+            "absence_records": inas_detail["records"],
+        }
+
     details = {
         "start_date": start_date,
         "cutoff": resolved_cutoff,
+        "is_annual": bool(calif and calif.get("is_annual")),
         "withdrawn_count": len(calif["withdrawn"]) if calif else 0,
         "withdrawn_names": calif["withdrawn"] if calif else [],
         "subjects": calif["subjects"] if calif else [],
         "annotations_summary": course_totals,
         "annotations_records": reg["records"] if reg else [],
         "tardies_summary": tardies_summary,
+        "attendance_summary": attendance_summary,
         "risk_students": riesgo["items"],
         "students_detail": students_detail,
         "warnings": warnings,
@@ -824,11 +1091,11 @@ def sync_from_folder(
     if not files:
         raise FileNotFoundError(f"No se encontraron archivos .xls, .xlsx o .csv en: {clean_dir}")
 
-    # Detect dedicated Lirmi Excel exports if present in folder
     detected: dict[str, str | None] = {
         "calificaciones": None,
         "asistencia_cursos": None,
         "asistencia_estudiantes": None,
+        "detalle_inasistencias": None,
         "registros_cursos": None,
         "atrasos_cursos": None,
         "atrasos_estudiantes": None,
@@ -844,6 +1111,8 @@ def sync_from_folder(
             detected["asistencia_cursos"] = fpath
         elif "asistencia_estudiantes" in low and detected["asistencia_estudiantes"] is None:
             detected["asistencia_estudiantes"] = fpath
+        elif "inasistencia" in low and detected["detalle_inasistencias"] is None:
+            detected["detalle_inasistencias"] = fpath
         elif "registros" in low and "cursos" in low and detected["registros_cursos"] is None:
             detected["registros_cursos"] = fpath
         elif "atrasos" in low and "cursos" in low and detected["atrasos_cursos"] is None:
@@ -853,7 +1122,7 @@ def sync_from_folder(
         elif "repitencia" in low and detected["riesgo_repitencia"] is None:
             detected["riesgo_repitencia"] = fpath
 
-    if detected["calificaciones"] or detected["registros_cursos"] or detected["atrasos_estudiantes"]:
+    if detected["calificaciones"] or detected["registros_cursos"] or detected["atrasos_estudiantes"] or detected["detalle_inasistencias"]:
         bundle = build_jefatura_bundle(
             course=course,
             period=period,
@@ -862,6 +1131,7 @@ def sync_from_folder(
             calificaciones_path=detected["calificaciones"],
             asistencia_cursos_path=detected["asistencia_cursos"],
             asistencia_estudiantes_path=detected["asistencia_estudiantes"],
+            detalle_inasistencias_path=detected["detalle_inasistencias"],
             registros_cursos_path=detected["registros_cursos"],
             atrasos_cursos_path=detected["atrasos_cursos"],
             atrasos_estudiantes_path=detected["atrasos_estudiantes"],
@@ -876,6 +1146,7 @@ def sync_from_folder(
                 "grades_file": os.path.basename(detected["calificaciones"]) if detected["calificaciones"] else None,
                 "attendance_file": os.path.basename(detected["asistencia_estudiantes"] or detected["asistencia_cursos"]) if (detected["asistencia_estudiantes"] or detected["asistencia_cursos"]) else None,
                 "annotations_file": os.path.basename(detected["registros_cursos"]) if detected["registros_cursos"] else None,
+                "absences_file": os.path.basename(detected["detalle_inasistencias"]) if detected["detalle_inasistencias"] else None,
             },
             "warnings": bundle["warnings"],
         }
