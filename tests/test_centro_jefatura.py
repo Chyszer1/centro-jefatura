@@ -21,6 +21,7 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 import app_paths  # noqa: E402
+import history_db  # noqa: E402
 import local_web_server  # noqa: E402
 import app_server  # noqa: E402
 import jefatura_cdp_sync  # noqa: E402
@@ -213,6 +214,8 @@ class TestCentroJefatura(unittest.TestCase):
                         self.assertIn("btnConfirmGeneratePpts", body)
                         self.assertIn("btnToggleProjector", body)
                         self.assertIn("btnOpenClearModal", body)
+                        self.assertIn("btnCompareSnapshots", body)
+                        self.assertIn("btnBackupHistoryDb", body)
                 finally:
                     srv.shutdown()
                     srv.server_close()
@@ -470,6 +473,199 @@ class TestCentroJefatura(unittest.TestCase):
                     all_text = "\n".join(zf.read(n).decode("utf-8", errors="ignore") for n in slide_xmls)
                     self.assertIn("Sin dato", all_text)
                     self.assertIn("Estudiante Ficticio Con Nombre Muy Extenso", all_text)
+
+    def test_sqlite_migration_dedup_compare_dossier_and_backup_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_data, old_state, old_det, old_set = (
+                app_server.DATA_DIR,
+                app_server.STATE_FILE,
+                app_server.DETAILS_FILE,
+                app_server.SETTINGS_FILE,
+            )
+            try:
+                app_server.DATA_DIR = tmp
+                app_server.STATE_FILE = os.path.join(tmp, "current_report.json")
+                app_server.DETAILS_FILE = os.path.join(tmp, "current_details.json")
+                app_server.SETTINGS_FILE = os.path.join(tmp, "settings.json")
+
+                # Seed legacy v1 state before SQLite exists -> verifies backup + migration without inventing dates
+                calif_a = Path(tmp) / "calif_a.xlsx"
+                att_a = Path(tmp) / "att_a.xlsx"
+                _make_calif_xlsx(
+                    calif_a,
+                    course="6° Básico A",
+                    period="Segundo semestre 2027",
+                    cutoff="01-08-2027",
+                    x_tag="X2",
+                    rows=[
+                        (1, "20111111-1", "Araya Soto Camila", 5.8, False),
+                        (2, "20222222-2", "Salinas Vera Tomas", 5.2, False),
+                    ],
+                )
+                _make_att_students_xlsx(
+                    att_a,
+                    [("Araya Soto Camila", 92, "20111111-1"), ("Salinas Vera Tomas", 86, "20222222-2")],
+                    include_run=True,
+                )
+                b_a = lirmi_exports.build_jefatura_bundle(
+                    course="6° Básico A",
+                    period="Segundo semestre 2027",
+                    start_date="27-07-2027",
+                    cutoff="01-08-2027",
+                    calificaciones_path=str(calif_a),
+                    asistencia_estudiantes_path=str(att_a),
+                )
+                app_server._save_state(
+                    b_a["report"],
+                    is_demo=False,
+                    source_label="Corte inicial",
+                    details=b_a["details"],
+                )
+
+                dash1 = app_server._dashboard_payload()
+                self.assertEqual(len(dash1["history_snapshots"]), 1)
+                self.assertTrue(any(p.name.startswith("pre_migration_") for p in history_db.get_backups_dir(tmp).glob("*.zip")))
+                sid_a = dash1["history_snapshots"][0]["id"]
+
+                # Re-ingesting identical cut must deduplicate without creating a second snapshot
+                dup_res = history_db.ingest_snapshot(
+                    tmp,
+                    school_name="Colegio Santa María",
+                    institution_id=21069,
+                    school_year=2027,
+                    report=b_a["report"],
+                    details=b_a["details"],
+                    sync_meta=None,
+                    source_label="Reimportado",
+                )
+                self.assertTrue(dup_res["deduplicated"])
+                self.assertEqual(dup_res["snapshot_id"], sid_a)
+                self.assertEqual(len(history_db.list_snapshots(tmp)), 1)
+
+                # Ingest second cut with new cutoff, grade progression, 1 entered and 1 exited student
+                calif_b = Path(tmp) / "calif_b.xlsx"
+                att_b = Path(tmp) / "att_b.xlsx"
+                _make_calif_xlsx(
+                    calif_b,
+                    course="6° Básico A",
+                    period="Segundo semestre 2027",
+                    cutoff="15-09-2027",
+                    x_tag="X2",
+                    rows=[
+                        (1, "20111111-1", "Araya Soto Camila", 6.4, False),
+                        (3, "20333333-3", "Zuniga Paz Luciana", 6.0, False),
+                    ],
+                )
+                _make_att_students_xlsx(
+                    att_b,
+                    [("Araya Soto Camila", 95, "20111111-1"), ("Zuniga Paz Luciana", 98, "20333333-3")],
+                    include_run=True,
+                )
+                b_b = lirmi_exports.build_jefatura_bundle(
+                    course="6° Básico A",
+                    period="Segundo semestre 2027",
+                    start_date="27-07-2027",
+                    cutoff="15-09-2027",
+                    calificaciones_path=str(calif_b),
+                    asistencia_estudiantes_path=str(att_b),
+                )
+                res_b = history_db.ingest_snapshot(
+                    tmp,
+                    school_name="Colegio Santa María",
+                    institution_id=21069,
+                    school_year=2027,
+                    report=b_b["report"],
+                    details=b_b["details"],
+                    sync_meta=None,
+                    source_label="Segundo corte",
+                )
+                sid_b = res_b["snapshot_id"]
+                self.assertFalse(res_b["deduplicated"])
+                self.assertEqual(len(history_db.list_snapshots(tmp)), 2)
+
+                # Mark meeting reference & compare snapshots
+                ref = app_server.mark_meeting_reference(sid_b, True, "Reunión Septiembre").structuredContent["meeting_ref_result"]
+                self.assertTrue(ref["is_meeting_ref"])
+
+                comp = app_server.compare_history_snapshots(sid_a, sid_b).structuredContent
+                self.assertTrue(comp["compatible"])
+                self.assertEqual(comp["population"]["compared"], 1)
+                self.assertEqual(len(comp["population"]["entered"]), 1)
+                self.assertEqual(len(comp["population"]["exited"]), 1)
+                self.assertAlmostEqual(comp["student_deltas"][0]["grade_delta"], 0.6, places=2)
+                self.assertAlmostEqual(comp["student_deltas"][0]["att_delta"], 3.0, places=1)
+
+                # Incompatible comparison (different period) must explain reason
+                calif_s1 = Path(tmp) / "calif_s1.xlsx"
+                _make_calif_xlsx(
+                    calif_s1,
+                    course="6° Básico A",
+                    period="Primer semestre 2027",
+                    cutoff="03-07-2027",
+                    x_tag="X1",
+                    rows=[(1, "20111111-1", "Araya Soto Camila", 6.1, False)],
+                )
+                b_s1 = lirmi_exports.build_jefatura_bundle(
+                    course="6° Básico A",
+                    period="Primer semestre 2027",
+                    start_date="04-03-2027",
+                    cutoff="03-07-2027",
+                    calificaciones_path=str(calif_s1),
+                )
+                sid_s1 = history_db.ingest_snapshot(
+                    tmp,
+                    school_name="Colegio Santa María",
+                    institution_id=21069,
+                    school_year=2027,
+                    report=b_s1["report"],
+                    details=b_s1["details"],
+                    sync_meta=None,
+                    source_label="Corte S1",
+                )["snapshot_id"]
+
+                incomp = app_server.compare_history_snapshots(sid_s1, sid_b).structuredContent
+                self.assertFalse(incomp["compatible"])
+                self.assertIn("no comparables", incomp["reason"].lower())
+
+                # Backup before extra snapshot, then add cut & restore backup
+                bak = app_server.backup_history_db("pre_restore_test").structuredContent["backup_created"]
+                calif_c = Path(tmp) / "calif_c.xlsx"
+                _make_calif_xlsx(calif_c, course="6° Básico A", period="Segundo semestre 2027", cutoff="20-10-2027", x_tag="X2")
+                b_c = lirmi_exports.build_jefatura_bundle(
+                    course="6° Básico A",
+                    period="Segundo semestre 2027",
+                    start_date="27-07-2027",
+                    cutoff="20-10-2027",
+                    calificaciones_path=str(calif_c),
+                )
+                history_db.ingest_snapshot(
+                    tmp,
+                    school_name="Colegio Santa María",
+                    institution_id=21069,
+                    school_year=2027,
+                    report=b_c["report"],
+                    details=b_c["details"],
+                    sync_meta=None,
+                    source_label="Extra cut",
+                )
+                self.assertEqual(len(history_db.list_snapshots(tmp)), 4)
+
+                app_server.restore_history_db(bak["path"])
+                self.assertEqual(len(history_db.list_snapshots(tmp)), 3)
+
+                # Student dossier across cuts & global search
+                hits = app_server.search_history_students("Araya").structuredContent["items"]
+                self.assertEqual(len(hits), 1)
+                dossier_res = app_server.get_student_dossier(student_key=hits[0]["student_key"]).structuredContent
+                self.assertTrue(dossier_res["found"])
+                dossier = dossier_res["dossier"]
+                self.assertGreaterEqual(len(dossier["history"]), 2)
+                self.assertGreaterEqual(len(dossier["subjects_evolution"]), 1)
+            finally:
+                app_server.DATA_DIR = old_data
+                app_server.STATE_FILE = old_state
+                app_server.DETAILS_FILE = old_det
+                app_server.SETTINGS_FILE = old_set
 
 
 if __name__ == "__main__":

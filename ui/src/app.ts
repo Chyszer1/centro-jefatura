@@ -260,6 +260,154 @@ interface UpdateCheckResult {
   message?: string;
 }
 
+interface HistorySourceRow {
+  source_key: string;
+  label: string;
+  file_name: string;
+  status: string;
+  rows_read: number;
+  matched: number;
+  unmatched_count: number;
+  duplicates_count: number;
+  ambiguities_count: number;
+}
+
+interface HistorySnapshotItem {
+  id: number;
+  course_id: number;
+  course: string;
+  school_name: string;
+  school_year: number;
+  period: string;
+  cutoff: string;
+  start_date: string;
+  extracted_at: string;
+  content_hash: string;
+  is_partial: boolean;
+  is_meeting_ref: boolean;
+  meeting_label: string;
+  source_label: string;
+  classGrade: number | null;
+  classAttendance: number | null;
+  positive: number | null;
+  negative: number | null;
+  student_count: number;
+  sources: HistorySourceRow[];
+}
+
+interface ReportVersionItem {
+  id: number;
+  snapshot_id: number | null;
+  created_at: string;
+  target_dir: string;
+  course: string;
+  period: string;
+  cutoff: string;
+  had_manual_edits: boolean;
+  draft_diffs: string[];
+  files: { name: string; path: string }[];
+  is_meeting_ref: boolean;
+  meeting_label: string;
+}
+
+interface DbBackupItem {
+  name: string;
+  path: string;
+  size_kb: number;
+  modified: string;
+}
+
+interface ComparisonResult {
+  compatible: boolean;
+  reason?: string;
+  same_start_date?: boolean;
+  range_note?: string;
+  snapshot_a?: { id: number; course: string; period: string; cutoff: string; start_date: string; extracted_at: string; is_partial: boolean; classGrade: number | null; classAttendance: number | null; positive: number | null; negative: number | null };
+  snapshot_b?: { id: number; course: string; period: string; cutoff: string; start_date: string; extracted_at: string; is_partial: boolean; classGrade: number | null; classAttendance: number | null; positive: number | null; negative: number | null };
+  population?: { count_a: number; count_b: number; compared: number; entered: { student_key: string; name: string }[]; exited: { student_key: string; name: string }[] };
+  class_deltas?: { grade_delta: number | null; att_delta: number | null; pos_delta: number | null; neg_delta: number | null };
+  student_deltas?: {
+    student_key: string;
+    name: string;
+    grade_a: number | null;
+    grade_b: number | null;
+    grade_delta: number | null;
+    att_a: number | null;
+    att_b: number | null;
+    att_delta: number | null;
+    neg_a: number | null;
+    neg_b: number | null;
+    neg_delta: number | null;
+    tardies_a: number | null;
+    tardies_b: number | null;
+    tardies_delta: number | null;
+  }[];
+}
+
+interface StudentDossier {
+  student: { student_key: string; name: string; course: string; school_year: number | null; n_lista: number | null; status: string };
+  latest: {
+    snapshot_id: number;
+    course: string;
+    period: string;
+    cutoff: string;
+    grade: number | null;
+    attendance: number | null;
+    attendance_with_medical: number | null;
+    attendance_with_justified: number | null;
+    positive: number | null;
+    negative: number | null;
+    observations: number | null;
+    interviews: number | null;
+    tardies: number | null;
+    tardies_time: string;
+    risk_alert: string;
+    risk_insufficient: string;
+    subjects: Record<string, number | string | null>;
+  } | null;
+  history: {
+    snapshot_id: number;
+    period: string;
+    cutoff: string;
+    extracted_at: string;
+    is_partial: boolean;
+    is_meeting_ref: boolean;
+    meeting_label: string;
+    grade: number | null;
+    attendance: number | null;
+    attendance_with_justified: number | null;
+    positive: number | null;
+    negative: number | null;
+    tardies: number | null;
+    risk_alert: string;
+  }[];
+  subjects_evolution: {
+    subject: string;
+    values: { snapshot_id: number; cutoff: string; period: string; value: number | string | null }[];
+  }[];
+  timeline: {
+    kind: string;
+    category: string;
+    date: string;
+    title: string;
+    subject: string;
+    author: string;
+    detail: string;
+    agreements: string;
+    cutoff: string;
+  }[];
+}
+
+interface StudentSearchHit {
+  student_key: string;
+  name: string;
+  course: string;
+  school_year: number;
+  n_lista: number | null;
+  status: string;
+  snapshots_count: number;
+}
+
 interface DashboardPayload {
   has_data: boolean;
   is_demo: boolean;
@@ -283,6 +431,10 @@ interface DashboardPayload {
   has_backup?: boolean;
   backup_info?: { backed_up_at?: string; course?: string; period?: string; cutoff?: string } | null;
   downloads_count?: number;
+  history_snapshots?: HistorySnapshotItem[];
+  report_versions?: ReportVersionItem[];
+  db_backups?: DbBackupItem[];
+  current_snapshot_id?: number | null;
   target_dir?: string;
   sync_status?: string;
   sync_message?: string;
@@ -301,6 +453,7 @@ type TabKey =
   | "anotaciones"
   | "atrasos"
   | "rankings"
+  | "historial"
   | "nomina"
   | "salidas";
 
@@ -349,11 +502,17 @@ const state: {
   dirty: boolean;
   tab: TabKey;
   openPopover: "sync" | "load" | "files" | "update" | null;
-  activeModal: "pre_export" | "config" | "clear" | null;
+  activeModal: "pre_export" | "config" | "clear" | "dossier" | null;
   allowCriticalExport: boolean;
   projectorMode: boolean;
   locked: boolean;
   showReconcil: boolean;
+  dossier: StudentDossier | null;
+  globalSearch: string;
+  globalSearchHits: StudentSearchHit[];
+  compareAId: string;
+  compareBId: string;
+  comparison: ComparisonResult | null;
   outDirDraft: string;
   syncFolderDraft: string;
   syncCourse: string;
@@ -394,6 +553,12 @@ const state: {
   projectorMode: false,
   locked: false,
   showReconcil: false,
+  dossier: null,
+  globalSearch: "",
+  globalSearchHits: [],
+  compareAId: "",
+  compareBId: "",
+  comparison: null,
   outDirDraft: "",
   syncFolderDraft: "",
   syncCourse: "",
@@ -789,6 +954,113 @@ async function handleRestoreBackup(): Promise<void> {
   render();
 }
 
+async function handleOpenDossier(studentKey: string, studentName: string, courseName = ""): Promise<void> {
+  if (state.projectorMode) {
+    setToast("Desactiva Modo Proyector para abrir fichas individuales.", "info");
+    render();
+    return;
+  }
+  const res = await callServer<{ found?: boolean; dossier?: StudentDossier }>("get_student_dossier", {
+    student_key: studentKey,
+    student_name: studentName,
+    course_name: courseName || state.dash?.report?.course || "",
+  });
+  if (res?.found && res.dossier) {
+    state.dossier = res.dossier;
+    state.activeModal = "dossier";
+  } else {
+    setToast("Aún no hay ficha histórica registrada en SQLite para ese estudiante.", "info");
+  }
+  render();
+}
+
+async function handleLoadHistorySnapshot(snapshotId: number): Promise<void> {
+  const res = await callServer<DashboardPayload>("load_history_snapshot", { snapshot_id: snapshotId });
+  if (res) {
+    state.dirty = false;
+    syncDash(res);
+    state.tab = "resumen";
+    setToast(`Corte histórico #${snapshotId} cargado en pantalla.`, "ok");
+  }
+  render();
+}
+
+async function handleCompareSnapshots(): Promise<void> {
+  const a = Number(state.compareAId);
+  const b = Number(state.compareBId);
+  if (!a || !b) {
+    setToast("Selecciona dos cortes del historial para comparar.", "error");
+    render();
+    return;
+  }
+  const res = await callServer<ComparisonResult>("compare_history_snapshots", {
+    snapshot_a_id: a,
+    snapshot_b_id: b,
+  });
+  if (res) {
+    state.comparison = res;
+    if (!res.compatible && res.reason) {
+      setToast(res.reason, "info");
+    }
+  }
+  render();
+}
+
+async function handleToggleMeetingRef(snapshotId: number, currentRef: boolean): Promise<void> {
+  const res = await callServer<DashboardPayload>("mark_meeting_reference", {
+    snapshot_id: snapshotId,
+    is_ref: !currentRef,
+    label: "",
+  });
+  if (res) {
+    syncDash(res);
+    setToast(!currentRef ? "Corte marcado como referencia para reunión." : "Marca de reunión quitada.", "ok");
+  }
+  render();
+}
+
+async function handleBackupHistoryDb(): Promise<void> {
+  const res = await callServer<DashboardPayload & { backup_created?: DbBackupItem }>("backup_history_db", { reason: "manual" });
+  if (res) {
+    syncDash(res);
+    setToast(`Respaldo SQLite creado: ${res.backup_created?.name || "OK"}`, "ok");
+  }
+  render();
+}
+
+async function handleRestoreHistoryDb(backupPath: string): Promise<void> {
+  const res = await callServer<DashboardPayload & { restore_result?: { restored_from?: string; snapshots_count?: number } }>(
+    "restore_history_db",
+    { backup_path: backupPath }
+  );
+  if (res) {
+    state.comparison = null;
+    syncDash(res);
+    setToast(
+      `Base restaurada desde ${res.restore_result?.restored_from || "respaldo"} (${res.restore_result?.snapshots_count ?? 0} cortes).`,
+      "ok"
+    );
+  }
+  render();
+}
+
+async function handleGlobalStudentSearch(q: string): Promise<void> {
+  state.globalSearch = q;
+  if (!q.trim()) {
+    state.globalSearchHits = [];
+    render();
+    return;
+  }
+  const res = await callServer<{ items?: StudentSearchHit[] }>("search_history_students", {
+    query: q.trim(),
+    course_name: "",
+  });
+  if (res?.items) {
+    state.globalSearchHits = res.items;
+  }
+  render();
+}
+
 async function handleSaveSchoolConfig(): Promise<void> {
   const res = await callServer<DashboardPayload>("save_school_config", {
     school_name: state.cfgSchoolName.trim(),
@@ -1031,6 +1303,23 @@ function renderOnboarding(): string {
           <div class="fp-sub">Carga 13 estudiantes ficticios (con empate en el 10° lugar) para explorar el diseño.</div>
         </button>
       </div>
+      ${
+        (state.dash?.history_snapshots?.length || 0) > 0
+          ? `<div class="fp-divider"></div>
+             <div class="fp-stack">
+               <div class="fp-stat-lbl">Cortes guardados en historial SQLite (${state.dash?.history_snapshots?.length})</div>
+               <div class="fp-pill-row">
+                 ${(state.dash?.history_snapshots || [])
+                   .slice(0, 6)
+                   .map(
+                     (h) =>
+                       `<button type="button" class="fp-btn" data-load-snapshot="${h.id}">${esc(h.course)} · ${esc(h.period)} · ${esc(h.cutoff)}</button>`
+                   )
+                   .join("")}
+               </div>
+             </div>`
+          : ""
+      }
     </section>
   `;
 }
@@ -1443,7 +1732,7 @@ function renderAsistenciaTab(rep: ReportData, details: DetailsPayload | null | u
                         const medUp = off !== null && med !== null && med > off;
                         const jusUp = off !== null && jus !== null && jus > off;
                         return `
-                          <tr>
+                          <tr class="fp-row-clickable" data-open-dossier-key="${esc(s.student_key || "")}" data-open-dossier-name="${esc(s.name)}">
                             <td class="fp-center fp-muted">${s.n_lista ?? "—"}</td>
                             <td><strong>${esc(s.name)}</strong></td>
                             <td class="fp-right fp-num fp-muted">${s.working_days ?? "—"}</td>
@@ -1636,7 +1925,10 @@ function renderEstudiantes(rep: ReportData, details: DetailsPayload | null | und
                     Atrasos: <strong>${selected.tardies === null ? "Sin fuente" : selected.tardies}</strong> ${selected.tardies_time ? `(${esc(selected.tardies_time)})` : ""}
                   </div>
                 </div>
-                <button type="button" id="btnCloseStudentDetail" class="fp-btn fp-btn-ghost">Cerrar ficha</button>
+                <div class="fp-controls">
+                  <button type="button" class="fp-btn fp-btn-primary fp-btn-ghost" data-open-dossier-key="${esc(selected.student_key || "")}" data-open-dossier-name="${esc(selected.name)}">Ficha integral histórica</button>
+                  <button type="button" id="btnCloseStudentDetail" class="fp-btn fp-btn-ghost">Cerrar ficha</button>
+                </div>
               </div>
 
               ${
@@ -1820,7 +2112,7 @@ function renderAtrasosYRiesgo(details: DetailsPayload | null | undefined): strin
                   ? studentsTardy
                       .map(
                         (s) => `
-                          <tr>
+                          <tr class="fp-row-clickable" data-open-dossier-key="${esc(s.student_key || "")}" data-open-dossier-name="${esc(s.name)}">
                             <td><strong>${esc(s.name)}</strong></td>
                             <td class="fp-right fp-num"><strong>${s.tardies}</strong></td>
                             <td class="fp-right fp-num">${s.tardies_justified}</td>
@@ -1857,7 +2149,7 @@ function renderAtrasosYRiesgo(details: DetailsPayload | null | undefined): strin
                   ? risks
                       .map(
                         (r) => `
-                          <tr>
+                          <tr class="fp-row-clickable" data-open-dossier-key="" data-open-dossier-name="${esc(r.name)}">
                             <td><strong>${esc(r.name)}</strong></td>
                             <td class="fp-center">${esc(r.insufficient_subjects)}</td>
                             <td class="fp-right fp-num">${r.attendance === null ? "—" : esc(fmtNum(r.attendance, 0)) + "%"}</td>
@@ -1882,7 +2174,7 @@ function renderRankingTable(title: string, rows: RankingRow[], isPercent: boolea
         .map((r) => {
           const badgeCls = r.rank === 1 ? "is-gold" : r.rank === 2 ? "is-silver" : r.rank === 3 ? "is-bronze" : "";
           return `
-            <tr>
+            <tr ${!state.projectorMode ? `class="fp-row-clickable" data-open-dossier-key="" data-open-dossier-name="${esc(r.name)}"` : ""}>
               <td class="fp-center"><span class="fp-rank-badge ${badgeCls}">${r.rank}°</span></td>
               <td>${esc(r.name)}</td>
               <td class="fp-num fp-right"><strong>${esc(fmtNum(r.value, 4))}${isPercent ? " %" : ""}</strong></td>
@@ -1993,8 +2285,197 @@ function renderNomina(rep: ReportData): string {
   `;
 }
 
+function renderHistorialTab(dash: DashboardPayload): string {
+  const snaps = dash.history_snapshots || [];
+  const backups = dash.db_backups || [];
+  const curId = dash.current_snapshot_id;
+  if (!state.compareAId && snaps.length >= 2) {
+    state.compareAId = String(snaps[1].id);
+    state.compareBId = String(snaps[0].id);
+  }
+  const comp = state.comparison;
+
+  const fmtDelta = (v: number | null | undefined, suffix = "", invertBad = false) => {
+    if (v === null || v === undefined) return `<span class="fp-muted">—</span>`;
+    const cls = v === 0 ? "fp-muted" : (invertBad ? v < 0 : v > 0) ? "fp-pct-up" : "fp-pct-low";
+    const sign = v > 0 ? "+" : "";
+    return `<span class="${cls}">${sign}${esc(fmtNum(v, 2))}${suffix}</span>`;
+  };
+
+  return `
+    <div class="fp-stack">
+      <section class="fp-panel fp-stack">
+        <div class="fp-chart-head">
+          <div>
+            <h2 class="fp-panel-title" style="margin:0">Cortes Históricos Guardados (${snaps.length})</h2>
+            <div class="fp-sub">Cada sincronización o carga oficial queda almacenada localmente en SQLite sin sobrescribir cortes anteriores ni duplicar importaciones idénticas.</div>
+          </div>
+          <button type="button" id="btnBackupHistoryDb" class="fp-btn" ${state.busy ? "disabled" : ""}>Crear respaldo SQLite</button>
+        </div>
+
+        <div class="fp-table-wrap">
+          <table class="fp-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Curso · Período</th>
+                <th>Corte</th>
+                <th>Extraído</th>
+                <th class="fp-right">Prom.</th>
+                <th class="fp-right">Asist.</th>
+                <th class="fp-center">Estado / Reunión</th>
+                <th>Acciones</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                snaps.length
+                  ? snaps
+                      .map((s) => `
+                        <tr class="${s.id === curId ? "fp-row-selected" : ""}">
+                          <td class="fp-num">#${s.id}</td>
+                          <td>
+                            <strong>${esc(s.course)}</strong>
+                            <div class="fp-sub">${esc(s.period)} (${s.student_count} est.)</div>
+                          </td>
+                          <td class="fp-num">${esc(s.cutoff)}${s.start_date ? `<div class="fp-sub">Desde ${esc(s.start_date)}</div>` : ""}</td>
+                          <td class="fp-sub">${esc(s.extracted_at)}<div class="fp-sub">${esc(s.source_label)}</div></td>
+                          <td class="fp-right fp-num"><strong>${esc(fmtNum(s.classGrade))}</strong></td>
+                          <td class="fp-right fp-num">${s.classAttendance === null ? "—" : esc(fmtNum(s.classAttendance, 1)) + "%"}</td>
+                          <td class="fp-center">
+                            ${s.id === curId ? `<span class="fp-badge fp-badge-obs">En pantalla</span>` : ""}
+                            ${s.is_partial ? `<span class="fp-badge fp-badge-amb">Parcial</span>` : `<span class="fp-badge fp-badge-pos">Completo</span>`}
+                            ${s.is_meeting_ref ? `<span class="fp-badge fp-badge-ent">${esc(s.meeting_label || "Reunión")}</span>` : ""}
+                          </td>
+                          <td>
+                            <div class="fp-controls">
+                              <button type="button" class="fp-btn fp-btn-ghost" data-load-snapshot="${s.id}">Cargar</button>
+                              <button type="button" class="fp-btn fp-btn-ghost" data-toggle-meeting="${s.id}" data-meeting-cur="${s.is_meeting_ref ? "1" : "0"}">${s.is_meeting_ref ? "Quitar reunión" : "Ref. reunión"}</button>
+                            </div>
+                          </td>
+                        </tr>`)
+                      .join("")
+                  : `<tr><td colspan="8" class="fp-center fp-muted" style="padding:18px">Aún no hay cortes históricos guardados. Sincroniza o carga un JSON para iniciar el historial.</td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="fp-panel fp-stack">
+        <div class="fp-chart-head">
+          <div>
+            <h2 class="fp-panel-title" style="margin:0">Comparador de Dos Cortes Compatibles</h2>
+            <div class="fp-sub">Solo compara cortes del mismo curso, año y período equivalente, distinguiendo ingresos/retiros en matrícula.</div>
+          </div>
+        </div>
+        ${
+          snaps.length < 2
+            ? `<div class="fp-muted">Se necesitan al menos 2 cortes guardados para comparar evolución.</div>`
+            : `<div class="fp-toolbar">
+                <select id="selCompareA" class="fp-select" style="max-width:340px">
+                  ${snaps.map((s) => `<option value="${s.id}" ${String(s.id) === state.compareAId ? "selected" : ""}>Base A (#${s.id}): ${esc(s.course)} · ${esc(s.period)} · ${esc(s.cutoff)}</option>`).join("")}
+                </select>
+                <select id="selCompareB" class="fp-select" style="max-width:340px">
+                  ${snaps.map((s) => `<option value="${s.id}" ${String(s.id) === state.compareBId ? "selected" : ""}>Nuevo B (#${s.id}): ${esc(s.course)} · ${esc(s.period)} · ${esc(s.cutoff)}</option>`).join("")}
+                </select>
+                <button type="button" id="btnCompareSnapshots" class="fp-btn fp-btn-primary" ${state.busy ? "disabled" : ""}>Comparar cortes</button>
+              </div>`
+        }
+        ${
+          comp
+            ? !comp.compatible
+              ? `<div class="fp-warn-banner"><strong>Comparación no aplicable:</strong> ${esc(comp.reason)}</div>`
+              : `<div class="fp-stack">
+                  <div class="${comp.same_start_date ? "fp-diff-box" : "fp-warn-banner"}">${esc(comp.range_note)}</div>
+                  <div class="fp-kpi-4">
+                    <article class="fp-panel">
+                      <div class="fp-stat-lbl">Δ Promedio curso</div>
+                      <div class="fp-stat-hero-val" style="margin:4px 0">${fmtDelta(comp.class_deltas?.grade_delta)}</div>
+                      <div class="fp-stat-sub">${esc(fmtNum(comp.snapshot_a?.classGrade))} → ${esc(fmtNum(comp.snapshot_b?.classGrade))}</div>
+                    </article>
+                    <article class="fp-panel">
+                      <div class="fp-stat-lbl">Δ Asistencia curso</div>
+                      <div class="fp-stat-hero-val" style="margin:4px 0">${fmtDelta(comp.class_deltas?.att_delta, " pts")}</div>
+                      <div class="fp-stat-sub">${esc(fmtNum(comp.snapshot_a?.classAttendance))}% → ${esc(fmtNum(comp.snapshot_b?.classAttendance))}%</div>
+                    </article>
+                    <article class="fp-panel">
+                      <div class="fp-stat-lbl">Δ Convivencia (+ / -)</div>
+                      <div class="fp-stat-val" style="margin:4px 0">${fmtDelta(comp.class_deltas?.pos_delta)} / ${fmtDelta(comp.class_deltas?.neg_delta, "", true)}</div>
+                      <div class="fp-stat-sub">Positivas y negativas grupales</div>
+                    </article>
+                    <article class="fp-panel">
+                      <div class="fp-stat-lbl">Población comparada</div>
+                      <div class="fp-stat-val" style="margin:4px 0">${comp.population?.compared ?? 0}</div>
+                      <div class="fp-stat-sub">+${comp.population?.entered.length ?? 0} ingreso(s) · -${comp.population?.exited.length ?? 0} salida(s)</div>
+                    </article>
+                  </div>
+                  <div class="fp-table-wrap">
+                    <table class="fp-table">
+                      <thead>
+                        <tr>
+                          <th>Estudiante</th>
+                          <th class="fp-right">Prom. A → B</th>
+                          <th class="fp-right">Δ Prom.</th>
+                          <th class="fp-right">Asist. A → B</th>
+                          <th class="fp-right">Δ Asist.</th>
+                          <th class="fp-right">Δ Neg.</th>
+                          <th class="fp-right">Δ Atrasos</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${(comp.student_deltas || [])
+                          .map(
+                            (r) => `
+                              <tr class="fp-row-clickable" data-open-dossier-key="${esc(r.student_key)}" data-open-dossier-name="${esc(r.name)}">
+                                <td><strong>${esc(r.name)}</strong></td>
+                                <td class="fp-right fp-num">${esc(fmtNum(r.grade_a, 1))} → ${esc(fmtNum(r.grade_b, 1))}</td>
+                                <td class="fp-right fp-num">${fmtDelta(r.grade_delta)}</td>
+                                <td class="fp-right fp-num">${r.att_a === null ? "—" : fmtNum(r.att_a, 0) + "%"} → ${r.att_b === null ? "—" : fmtNum(r.att_b, 0) + "%"}</td>
+                                <td class="fp-right fp-num">${fmtDelta(r.att_delta, "%")}</td>
+                                <td class="fp-right fp-num">${fmtDelta(r.neg_delta, "", true)}</td>
+                                <td class="fp-right fp-num">${fmtDelta(r.tardies_delta, "", true)}</td>
+                              </tr>`
+                          )
+                          .join("")}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>`
+            : ""
+        }
+      </section>
+
+      <section class="fp-panel fp-stack">
+        <div class="fp-chart-head">
+          <h2 class="fp-panel-title" style="margin:0">Respaldos SQLite (${backups.length})</h2>
+        </div>
+        <div class="fp-files-list">
+          ${
+            backups.length
+              ? backups
+                  .map(
+                    (b) => `
+                      <div class="fp-file-row">
+                        <div>
+                          <div class="fp-file-name">${esc(b.name)}</div>
+                          <div class="fp-sub">${esc(b.size_kb)} KB · ${esc(b.modified)}</div>
+                        </div>
+                        <button type="button" class="fp-btn fp-btn-ghost" data-restore-db="${esc(b.path)}" ${state.busy ? "disabled" : ""}>Restaurar respaldo</button>
+                      </div>`
+                  )
+                  .join("")
+              : `<div class="fp-muted">Sin respaldos manuales o automáticos en esta carpeta aún.</div>`
+          }
+        </div>
+      </section>
+    </div>
+  `;
+}
+
 function renderSalidas(dash: DashboardPayload): string {
   const files = dash.existing_files || [];
+  const versions = dash.report_versions || [];
   const canCtx = Boolean(state.caps.updateModelContext);
   const canOpen = Boolean(state.caps.openLinks);
   return `
@@ -2049,6 +2530,34 @@ function renderSalidas(dash: DashboardPayload): string {
                   )
                   .join("")
               : `<div class="fp-muted">No hay archivos .pptx aún en esta carpeta. Pulsa «Generar ambos PPTX».</div>`
+          }
+        </div>
+      </section>
+
+      <section class="fp-panel fp-stack">
+        <h2 class="fp-panel-title" style="margin:0">Registro de Versiones Exportadas (${versions.length})</h2>
+        <div class="fp-files-list">
+          ${
+            versions.length
+              ? versions
+                  .slice(0, 12)
+                  .map(
+                    (v) => `
+                      <div class="fp-file-row">
+                        <div>
+                          <div class="fp-file-name">${esc(v.course)} · ${esc(v.period)} · Corte ${esc(v.cutoff)}</div>
+                          <div class="fp-sub">
+                            ${esc(v.created_at)}
+                            ${v.snapshot_id ? ` · Corte SQLite #${v.snapshot_id}` : ""}
+                            ${v.is_meeting_ref ? ` · <strong>${esc(v.meeting_label || "Referencia reunión")}</strong>` : ""}
+                            ${v.had_manual_edits ? ` · Con ajustes manuales` : ""}
+                          </div>
+                        </div>
+                        <span class="fp-pill fp-pill-navy">${v.files.length} archivo(s)</span>
+                      </div>`
+                  )
+                  .join("")
+              : `<div class="fp-muted">Sin historial de exportaciones registradas todavía.</div>`
           }
         </div>
       </section>
@@ -2181,6 +2690,92 @@ function renderModals(dash: DashboardPayload | null, rep: ReportData | null): st
           </div>
           <div class="fp-modal-foot">
             <button type="button" id="btnCancelModal" class="fp-btn">Cancelar</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  if (state.activeModal === "dossier" && state.dossier) {
+    const d = state.dossier;
+    const lat = d.latest;
+    return `
+      <div class="fp-modal-backdrop" id="fpModalBackdrop">
+        <div class="fp-modal" style="width:min(820px,100%)" role="dialog" aria-modal="true" aria-label="Ficha Integral del Estudiante">
+          <div class="fp-modal-head">
+            <div>
+              <h2 class="fp-modal-title">${esc(d.student.name)}</h2>
+              <div class="fp-sub">${esc(d.student.course)} (${d.student.school_year ?? "—"}) · N° lista: ${d.student.n_lista ?? "—"} · ${d.history.length} corte(s) en historial</div>
+            </div>
+            <button type="button" id="btnCloseModal" class="fp-btn fp-btn-ghost">Cerrar</button>
+          </div>
+          ${
+            lat
+              ? `<div class="fp-kpi-4">
+                  <div class="fp-panel"><div class="fp-stat-lbl">Promedio (${esc(lat.cutoff)})</div><div class="fp-stat-val">${esc(fmtNum(lat.grade))}</div></div>
+                  <div class="fp-panel"><div class="fp-stat-lbl">Asistencia oficial</div><div class="fp-stat-val">${lat.attendance === null ? "—" : fmtNum(lat.attendance, 1) + "%"}</div><div class="fp-stat-sub">${lat.attendance_with_justified != null ? `+Justif: ${fmtNum(lat.attendance_with_justified, 1)}%` : ""}</div></div>
+                  <div class="fp-panel"><div class="fp-stat-lbl">Convivencia</div><div class="fp-stat-val">${lat.positive === null ? "—" : `+${lat.positive} / -${lat.negative ?? 0}`}</div><div class="fp-stat-sub">${lat.interviews ?? 0} entr · ${lat.observations ?? 0} obs</div></div>
+                  <div class="fp-panel"><div class="fp-stat-lbl">Atrasos / Riesgo</div><div class="fp-stat-val">${lat.tardies === null ? "—" : lat.tardies}</div><div class="fp-stat-sub">${esc(lat.risk_alert || "Sin alerta oficial")}</div></div>
+                </div>`
+              : ""
+          }
+          ${
+            d.subjects_evolution.length
+              ? `<div class="fp-stack">
+                  <div class="fp-stat-lbl">Evolución por asignatura a través de los cortes</div>
+                  <div class="fp-table-wrap" style="max-height:220px">
+                    <table class="fp-table">
+                      <thead>
+                        <tr>
+                          <th>Asignatura</th>
+                          ${d.history.map((h) => `<th class="fp-right">${esc(h.cutoff)}<div class="fp-sub" style="color:inherit;opacity:0.8">${esc(h.period)}</div></th>`).join("")}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${d.subjects_evolution
+                          .map(
+                            (row) => `
+                              <tr>
+                                <td><strong>${esc(row.subject.replace(/^\(\*\*\)\s*/, ""))}</strong></td>
+                                ${row.values
+                                  .map((v) => {
+                                    const isLow = typeof v.value === "number" && v.value < 4.0;
+                                    return `<td class="fp-right fp-num ${isLow ? "fp-pct-low" : ""}">${esc(v.value ?? "—")}</td>`;
+                                  })
+                                  .join("")}
+                              </tr>`
+                          )
+                          .join("")}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>`
+              : ""
+          }
+          ${
+            d.timeline.length
+              ? `<div class="fp-stack">
+                  <div class="fp-stat-lbl">Línea de tiempo unificada (convivencia, entrevistas e inasistencias: ${d.timeline.length})</div>
+                  <div class="fp-rec-list" style="max-height:240px">
+                    ${d.timeline
+                      .slice(0, 60)
+                      .map(
+                        (ev) => `
+                          <div class="fp-rec-card">
+                            <div class="fp-rec-head">
+                              <div>${ev.kind === "absence" ? `<span class="fp-badge fp-badge-obs">Inasistencia</span>` : renderKindBadge(ev.category, ev.title)} <strong>${esc(ev.title)}</strong></div>
+                              <span class="fp-rec-meta">${esc(ev.date)}${ev.author ? ` · ${esc(ev.author)}` : ""}</span>
+                            </div>
+                            ${ev.detail ? `<div class="fp-rec-text">${esc(ev.detail)}</div>` : ""}
+                            ${ev.agreements ? `<div class="fp-rec-meta"><strong>Acuerdos:</strong> ${esc(ev.agreements)}</div>` : ""}
+                          </div>`
+                      )
+                      .join("")}
+                  </div>
+                </div>`
+              : `<div class="fp-muted">Sin eventos individuales registrados en la línea de tiempo.</div>`
+          }
+          <div class="fp-modal-foot">
+            <button type="button" id="btnCancelModal" class="fp-btn">Cerrar</button>
           </div>
         </div>
       </div>`;
@@ -2344,7 +2939,7 @@ function render(): void {
         </div>`
       : "";
 
-  const projPrivateTabs: TabKey[] = ["estudiantes", "anotaciones", "atrasos", "nomina"];
+  const projPrivateTabs: TabKey[] = ["estudiantes", "anotaciones", "atrasos", "historial", "nomina"];
   if (state.projectorMode && projPrivateTabs.includes(state.tab)) {
     state.tab = "resumen";
   }
@@ -2369,12 +2964,14 @@ function render(): void {
     else if (state.tab === "anotaciones") mainHtml += renderAnotaciones(details);
     else if (state.tab === "atrasos") mainHtml += renderAtrasosYRiesgo(details);
     else if (state.tab === "rankings") mainHtml += renderRankings(st);
+    else if (state.tab === "historial") mainHtml += renderHistorialTab(dash);
     else if (state.tab === "nomina") mainHtml += renderNomina(rep);
     else mainHtml += renderSalidas(dash);
   }
 
   const annCount = details?.annotations_records?.length || 0;
   const riskCount = details?.risk_students?.length || 0;
+  const snapCount = dash?.history_snapshots?.length || 0;
   const allTabs: [TabKey, string][] = [
     ["resumen", "Resumen"],
     ["asistencia", "Asistencia"],
@@ -2382,6 +2979,7 @@ function render(): void {
     ["anotaciones", `Anotaciones${annCount ? ` (${annCount})` : ""}`],
     ["atrasos", `Atrasos y Riesgo${riskCount ? ` (${riskCount})` : ""}`],
     ["rankings", "Rankings"],
+    ["historial", `Historial${snapCount ? ` (${snapCount})` : ""}`],
     ["nomina", "Nómina (PPT)"],
     ["salidas", `Salidas (${fileCount})`],
   ];
@@ -2435,6 +3033,28 @@ function render(): void {
                 )
                 .join("")}
             </nav>`
+          : ""
+      }
+
+      ${
+        !state.projectorMode && snapCount > 0
+          ? `<div class="fp-toolbar" style="gap:8px">
+              <div class="fp-inline-form" style="flex:1;max-width:380px">
+                <input id="inpGlobalStudentSearch" class="fp-input" value="${esc(state.globalSearch)}" placeholder="Búsqueda global de ficha en historial..." />
+                <button type="button" id="btnGlobalSearchGo" class="fp-btn">Buscar ficha</button>
+              </div>
+              ${
+                state.globalSearchHits.length
+                  ? `<div class="fp-pill-row">${state.globalSearchHits
+                      .slice(0, 5)
+                      .map(
+                        (h) =>
+                          `<button type="button" class="fp-chart-link" data-open-dossier-key="${esc(h.student_key)}" data-open-dossier-name="${esc(h.name)}">${esc(h.name)} · ${esc(h.course)}</button>`
+                      )
+                      .join("")}</div>`
+                  : ""
+              }
+            </div>`
           : ""
       }
 
@@ -2742,6 +3362,53 @@ function bindEvents(): void {
       render();
     });
   });
+
+  // Historial SQLite & Ficha Integral handlers
+  document.getElementById("btnGlobalSearchGo")?.addEventListener("click", () => {
+    const inp = document.getElementById("inpGlobalStudentSearch") as HTMLInputElement | null;
+    void handleGlobalStudentSearch(inp?.value || state.globalSearch);
+  });
+  document.getElementById("inpGlobalStudentSearch")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void handleGlobalStudentSearch((e.target as HTMLInputElement).value);
+    }
+  });
+  document.querySelectorAll<HTMLElement>("[data-open-dossier-key]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const sk = el.dataset.openDossierKey || "";
+      const sn = el.dataset.openDossierName || "";
+      void handleOpenDossier(sk, sn);
+    });
+  });
+  document.getElementById("btnBackupHistoryDb")?.addEventListener("click", () => void handleBackupHistoryDb());
+  document.querySelectorAll<HTMLElement>("[data-restore-db]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const bp = btn.dataset.restoreDb || "";
+      if (bp) void handleRestoreHistoryDb(bp);
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-load-snapshot]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = Number(btn.dataset.loadSnapshot);
+      if (id) void handleLoadHistorySnapshot(id);
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-toggle-meeting]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = Number(btn.dataset.toggleMeeting);
+      const isCur = btn.dataset.meetingCur === "1";
+      if (id) void handleToggleMeetingRef(id, isCur);
+    });
+  });
+  document.getElementById("selCompareA")?.addEventListener("change", (e) => {
+    state.compareAId = (e.target as HTMLSelectElement).value;
+  });
+  document.getElementById("selCompareB")?.addEventListener("change", (e) => {
+    state.compareBId = (e.target as HTMLSelectElement).value;
+  });
+  document.getElementById("btnCompareSnapshots")?.addEventListener("click", () => void handleCompareSnapshots());
 
   // Salidas links
   document.querySelectorAll<HTMLElement>("[data-open-uri]").forEach((btn) => {

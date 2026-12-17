@@ -23,6 +23,7 @@ from mcp.types import CallToolResult, TextContent
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import app_paths
+import history_db
 import jefatura_cdp_sync
 import lirmi_exports
 import updater
@@ -337,6 +338,7 @@ def _save_state(
     has_manual_edits: bool = False,
     draft_diffs: list[str] | None = None,
     details_stale: bool = False,
+    snapshot_id: int | None = None,
 ) -> dict[str, Any]:
     validate_report(report)
     now_str = datetime.now().strftime("%d-%m-%Y %H:%M")
@@ -353,6 +355,8 @@ def _save_state(
         "official_report": off_rep,
         "report": report,
     }
+    if snapshot_id is not None:
+        state["snapshot_id"] = int(snapshot_id)
     if sync_meta is not None:
         state["sync_meta"] = sync_meta
     with open(STATE_FILE, "w", encoding="utf-8") as f:
@@ -360,6 +364,34 @@ def _save_state(
     if not preserve_details:
         _save_details(details)
     return state
+
+
+def _ingest_current_to_history(
+    *,
+    report: dict[str, Any],
+    details: dict[str, Any] | None,
+    sync_meta: dict[str, Any] | None,
+    source_label: str,
+) -> dict[str, Any]:
+    settings = _load_settings()
+    yr = history_db._extract_year(report.get("period", ""), settings.get("school_year"))
+    res = history_db.ingest_snapshot(
+        DATA_DIR,
+        school_name=str(settings.get("school_name") or "Colegio Santa María"),
+        institution_id=settings.get("institution_id"),
+        school_year=yr,
+        report=report,
+        details=details,
+        sync_meta=sync_meta,
+        source_label=source_label,
+    )
+    # Persist resolved snapshot_id in STATE_FILE
+    cur = _load_state()
+    if cur is not None:
+        cur["snapshot_id"] = int(res["snapshot_id"])
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(cur, f, ensure_ascii=False, indent=2)
+    return res
 
 
 def _list_pptx_files(out_dir: str) -> list[dict[str, Any]]:
@@ -463,6 +495,17 @@ def _dashboard_payload(out_dir: str = "") -> dict[str, Any]:
     resolved_out = out_dir.strip() if out_dir and out_dir.strip() else settings.get("out_dir", DEFAULT_OUT_DIR)
     sync_folder = settings.get("sync_folder", DEFAULT_SYNC_FOLDER)
     state = _load_state()
+    details = _load_details()
+    history_db.ensure_initialized(
+        DATA_DIR,
+        existing_state=state,
+        existing_details=details,
+        school_config=settings,
+    )
+    snapshots = history_db.list_snapshots(DATA_DIR)
+    report_versions = history_db.list_report_versions(DATA_DIR)
+    db_backups = history_db.list_backups(DATA_DIR)
+
     rb = updater._latest_rollback_backup(DATA_DIR)
     backup_info = _has_backup()
     sync_dir = os.path.join(DATA_DIR, "cdp_latest_exports")
@@ -485,6 +528,10 @@ def _dashboard_payload(out_dir: str = "") -> dict[str, Any]:
         "has_backup": bool(backup_info),
         "backup_info": backup_info,
         "downloads_count": downloads_count,
+        "history_snapshots": snapshots,
+        "report_versions": report_versions,
+        "db_backups": db_backups,
+        "current_snapshot_id": state.get("snapshot_id") if state else None,
         "app_version": version.APP_VERSION,
         "github_repo": updater._resolve_repo(DATA_DIR),
         "self_update_supported": updater.can_self_update(),
@@ -511,7 +558,6 @@ def _dashboard_payload(out_dir: str = "") -> dict[str, Any]:
             "details": None,
         }
     report = state["report"]
-    details = _load_details()
     return {
         **base,
         "has_data": True,
@@ -756,10 +802,17 @@ def sync_jefatura_fast_cdp(
         sync_meta=sync_meta,
         details=details,
     )
+    hist_res = _ingest_current_to_history(
+        report=report,
+        details=details,
+        sync_meta=sync_meta,
+        source_label=label,
+    )
     dash = _dashboard_payload()
     dash["sync_status"] = "OK"
+    dup_note = " (corte idéntico ya guardado)" if hist_res.get("deduplicated") else ""
     dash["sync_message"] = (
-        f"Sincronizado{' parcialmente' if res.get('is_partial') else ''} en {res.get('elapsed_s', '?')}s: {report['course']} ({len(report['students'])} activos)."
+        f"Sincronizado{' parcialmente' if res.get('is_partial') else ''} en {res.get('elapsed_s', '?')}s: {report['course']} ({len(report['students'])} activos){dup_note}."
     )
     st = dash["stats"]
     return CallToolResult(
@@ -804,6 +857,12 @@ def sync_from_lirmi_exports(
         sync_meta=sync_meta,
         details=parsed.get("details"),
     )
+    _ingest_current_to_history(
+        report=report,
+        details=parsed.get("details"),
+        sync_meta=sync_meta,
+        source_label="Exportaciones oficiales Lirmi",
+    )
     dash = _dashboard_payload()
     st = dash["stats"]
     warn_txt = (" Avisos: " + " | ".join(parsed["warnings"])) if parsed["warnings"] else ""
@@ -843,6 +902,12 @@ def load_jefatura_json(json_path: str = "", data: dict[str, Any] | None = None) 
 
     _backup_current_state()
     _save_state(payload, is_demo=False, source_label=source_label, details=None)
+    _ingest_current_to_history(
+        report=payload,
+        details=None,
+        sync_meta=None,
+        source_label=source_label,
+    )
     dash = _dashboard_payload()
     st = dash["stats"]
     return CallToolResult(
@@ -900,6 +965,7 @@ def save_jefatura_draft(report: dict[str, Any], out_dir: str = "") -> CallToolRe
         has_manual_edits=bool(diffs),
         draft_diffs=diffs,
         details_stale=details_stale,
+        snapshot_id=prev.get("snapshot_id") if prev else None,
     )
     return CallToolResult(
         content=[TextContent(type="text", text="Cambios guardados conservando el corte oficial y advertencias.")],
@@ -932,6 +998,7 @@ def restore_official_report() -> CallToolResult:
         has_manual_edits=False,
         draft_diffs=[],
         details_stale=False,
+        snapshot_id=prev.get("snapshot_id"),
     )
     return CallToolResult(
         content=[TextContent(type="text", text="Se restauraron los datos oficiales originales del corte.")],
@@ -1052,8 +1119,7 @@ def generate_jefatura_ppts(out_dir: str = "", create_subfolder: bool = True, all
             raise RuntimeError(err)
 
     generated = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-    dash = _dashboard_payload(base_dir)
-    dash["generated"] = [
+    gen_files_meta = [
         {
             "name": os.path.basename(p),
             "path": p,
@@ -1062,6 +1128,21 @@ def generate_jefatura_ppts(out_dir: str = "", create_subfolder: bool = True, all
         }
         for p in generated
     ]
+    if not state.get("is_demo"):
+        history_db.log_report_version(
+            DATA_DIR,
+            snapshot_id=state.get("snapshot_id"),
+            target_dir=target_dir,
+            course=report["course"],
+            period=report["period"],
+            cutoff=report["cutoff"],
+            had_manual_edits=bool(state.get("has_manual_edits")),
+            draft_diffs=list(state.get("draft_diffs") or []),
+            files=[{"name": f["name"], "path": f["path"]} for f in gen_files_meta],
+        )
+
+    dash = _dashboard_payload(base_dir)
+    dash["generated"] = gen_files_meta
     dash["target_dir"] = target_dir
     return CallToolResult(
         content=[
@@ -1070,6 +1151,98 @@ def generate_jefatura_ppts(out_dir: str = "", create_subfolder: bool = True, all
                 text="Presentaciones generadas en:\n" + "\n".join(generated),
             )
         ],
+        structuredContent=dash,
+    )
+
+
+@mcp.tool(name="load_history_snapshot", title="Cargar corte histórico guardado", meta={"ui": {"visibility": ["app"]}})
+def load_history_snapshot(snapshot_id: int) -> CallToolResult:
+    bundle = history_db.get_snapshot_bundle(DATA_DIR, snapshot_id)
+    if not bundle:
+        raise ValueError(f"No se encontró el corte #{snapshot_id} en el historial.")
+    _backup_current_state()
+    _save_state(
+        bundle["report"],
+        is_demo=False,
+        source_label=f"Historial · {bundle['source_label']}",
+        sync_meta=bundle.get("sync_meta"),
+        details=bundle.get("details"),
+        official_source_label=bundle["source_label"],
+        official_updated_at=bundle["extracted_at"],
+        snapshot_id=bundle["snapshot_id"],
+    )
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Corte histórico #{snapshot_id} cargado.")],
+        structuredContent=_dashboard_payload(),
+    )
+
+
+@mcp.tool(name="compare_history_snapshots", title="Comparar dos cortes del historial", meta={"ui": {"visibility": ["app"]}})
+def compare_history_snapshots(snapshot_a_id: int, snapshot_b_id: int) -> CallToolResult:
+    comp = history_db.compare_snapshots(DATA_DIR, snapshot_a_id, snapshot_b_id)
+    return CallToolResult(
+        content=[TextContent(type="text", text="Comparación completada." if comp.get("compatible") else comp.get("reason", ""))],
+        structuredContent=comp,
+    )
+
+
+@mcp.tool(name="mark_meeting_reference", title="Marcar corte como referencia para reunión", meta={"ui": {"visibility": ["app"]}})
+def mark_meeting_reference(snapshot_id: int, is_ref: bool = True, label: str = "") -> CallToolResult:
+    res = history_db.mark_meeting_reference(DATA_DIR, snapshot_id, is_ref=is_ref, label=label)
+    dash = _dashboard_payload()
+    dash["meeting_ref_result"] = res
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Corte #{snapshot_id} actualizado.")],
+        structuredContent=dash,
+    )
+
+
+@mcp.tool(name="get_student_dossier", title="Obtener ficha integral histórica del estudiante", meta={"ui": {"visibility": ["app"]}})
+def get_student_dossier(student_key: str = "", student_name: str = "", course_name: str = "") -> CallToolResult:
+    dossier = history_db.get_student_dossier(
+        DATA_DIR,
+        student_key=student_key,
+        student_name=student_name,
+        course_name=course_name,
+    )
+    if not dossier:
+        return CallToolResult(
+            content=[TextContent(type="text", text="Sin ficha histórica para ese estudiante.")],
+            structuredContent={"found": False},
+        )
+    return CallToolResult(
+        content=[TextContent(type="text", text="Ficha integral cargada.")],
+        structuredContent={"found": True, "dossier": dossier},
+    )
+
+
+@mcp.tool(name="search_history_students", title="Buscar estudiantes en todo el historial", meta={"ui": {"visibility": ["app"]}})
+def search_history_students(query: str = "", course_name: str = "") -> CallToolResult:
+    items = history_db.search_students(DATA_DIR, query=query, course_name=course_name)
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"{len(items)} coincidencia(s).")],
+        structuredContent={"items": items},
+    )
+
+
+@mcp.tool(name="backup_history_db", title="Crear respaldo protegido de base SQLite", meta={"ui": {"visibility": ["app"]}})
+def backup_history_db(reason: str = "manual") -> CallToolResult:
+    bak = history_db.create_backup(DATA_DIR, reason=reason)
+    dash = _dashboard_payload()
+    dash["backup_created"] = bak
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Respaldo creado: {bak['name']} ({bak['size_kb']} KB).")],
+        structuredContent=dash,
+    )
+
+
+@mcp.tool(name="restore_history_db", title="Restaurar base SQLite desde respaldo", meta={"ui": {"visibility": ["app"]}})
+def restore_history_db(backup_path: str) -> CallToolResult:
+    res = history_db.restore_backup(DATA_DIR, backup_path)
+    dash = _dashboard_payload()
+    dash["restore_result"] = res
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Base restaurada desde {res['restored_from']} ({res['snapshots_count']} cortes).")],
         structuredContent=dash,
     )
 

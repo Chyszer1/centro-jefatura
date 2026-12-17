@@ -26,9 +26,11 @@ if dist_node_exe.is_file():
 hiddenimports = [
     "app_paths",
     "app_server",
+    "history_db",
     "jefatura_cdp_sync",
     "lirmi_exports",
     "local_web_server",
+    "sqlite3",
     "updater",
     "version",
     "xlrd",
