@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.request
+import zipfile
 from pathlib import Path
+
+import openpyxl
 
 ROOT = Path(__file__).resolve().parent.parent
 SERVER_DIR = ROOT / "server"
@@ -19,9 +23,88 @@ if str(SERVER_DIR) not in sys.path:
 import app_paths  # noqa: E402
 import local_web_server  # noqa: E402
 import app_server  # noqa: E402
+import jefatura_cdp_sync  # noqa: E402
 import lirmi_exports  # noqa: E402
 import updater  # noqa: E402
 import version  # noqa: E402
+
+
+def _make_calif_xlsx(
+    path: Path,
+    *,
+    course: str = "4° Básico A",
+    period: str = "Primer semestre 2027",
+    cutoff: str = "15-06-2027",
+    x_tag: str = "X1",
+    rows: list[tuple[int, str, str, float | None, bool]] | None = None,
+    annual: bool = False,
+) -> None:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Calificaciones"
+    ws["A2"] = "Curso:"
+    ws["B2"] = course
+    ws["A3"] = "Período:"
+    ws["B3"] = period
+    ws["A4"] = "Fecha:"
+    ws["B4"] = cutoff
+    ws["A5"] = "Promedio curso:"
+    ws["B5"] = 6.1
+
+    if annual:
+        ws["D6"] = "Lenguaje"
+        ws["G6"] = "Promedio estudiante"
+        ws.merge_cells("D6:F6")
+        ws.merge_cells("G6:I6")
+        ws["A7"], ws["B7"], ws["C7"] = "N°", "RUN", "Estudiante"
+        ws["D7"], ws["E7"], ws["F7"] = "X1", "X2", "XF"
+        ws["G7"], ws["H7"], ws["I7"] = "X1", "X2", "XF"
+        for idx, (num, run, name, grade, withdrawn) in enumerate(
+            rows or [(1, "20111222-3", "Araya Soto Camila", 6.3, False)], start=8
+        ):
+            ws.cell(idx, 1, num)
+            ws.cell(idx, 2, run)
+            c_name = ws.cell(idx, 3, name)
+            if withdrawn:
+                c_name.font = openpyxl.styles.Font(strike=True)
+            ws.cell(idx, 4, 5.8)
+            ws.cell(idx, 5, 6.2)
+            ws.cell(idx, 6, grade)
+            ws.cell(idx, 7, 5.9)
+            ws.cell(idx, 8, 6.3)
+            ws.cell(idx, 9, grade)
+    else:
+        ws["D6"] = "Lenguaje"
+        ws["A7"], ws["B7"], ws["C7"], ws["D7"], ws["E7"] = "N°", "RUN", "Estudiante", x_tag, x_tag
+        for idx, (num, run, name, grade, withdrawn) in enumerate(
+            rows or [(1, "20111222-3", "Araya Soto Camila", 6.1, False)], start=8
+        ):
+            ws.cell(idx, 1, num)
+            ws.cell(idx, 2, run)
+            c_name = ws.cell(idx, 3, name)
+            if withdrawn:
+                c_name.font = openpyxl.styles.Font(strike=True)
+            ws.cell(idx, 4, grade)
+            ws.cell(idx, 5, grade)
+    wb.save(path)
+
+
+def _make_att_students_xlsx(
+    path: Path,
+    rows: list[tuple[str, float | str | None, str]],
+    include_run: bool = False,
+) -> None:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    if include_run:
+        ws.append(["Estudiante", "RUN", "Estado", "Porcentaje asistencia"])
+        for name, pct, run in rows:
+            ws.append([name, run, "Activo", pct])
+    else:
+        ws.append(["Estudiante", "Estado", "Porcentaje asistencia"])
+        for name, pct, _ in rows:
+            ws.append([name, "Activo", pct])
+    wb.save(path)
 
 
 class TestCentroJefatura(unittest.TestCase):
@@ -126,6 +209,10 @@ class TestCentroJefatura(unittest.TestCase):
                     with urllib.request.urlopen(f"http://127.0.0.1:{p}/app.html", timeout=2) as r:
                         body = r.read().decode("utf-8")
                         self.assertIn("Centro Jefatura", body)
+                        self.assertIn("btnOpenConfigModal", body)
+                        self.assertIn("btnConfirmGeneratePpts", body)
+                        self.assertIn("btnToggleProjector", body)
+                        self.assertIn("btnOpenClearModal", body)
                 finally:
                     srv.shutdown()
                     srv.server_close()
@@ -137,6 +224,252 @@ class TestCentroJefatura(unittest.TestCase):
                 app_server.STATE_FILE = old_state
                 app_server.DETAILS_FILE = old_det
                 app_server.SETTINGS_FILE = old_set
+
+    def test_missing_source_vs_zero_vs_empty_attendance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            calif_p = Path(tmp) / "calif.xlsx"
+            att_p = Path(tmp) / "att_est.xlsx"
+            _make_calif_xlsx(
+                calif_p,
+                course="4° Básico A",
+                period="Segundo semestre 2027",
+                x_tag="X2",
+                rows=[
+                    (1, "20111222-3", "Araya Soto Camila", 6.2, False),
+                    (2, "20222333-4", "Bustos Mora Diego", 5.1, False),
+                    (3, "20333444-5", "Campos Ruiz Elena", 4.8, False),
+                    (4, "20444555-6", "Retirado Uno", 5.0, True),
+                ],
+            )
+            _make_att_students_xlsx(
+                att_p,
+                [
+                    ("Araya Soto Camila", 0, ""),
+                    ("Bustos Mora Diego", "", ""),
+                ],
+            )
+            bundle = lirmi_exports.build_jefatura_bundle(
+                course="4° Básico A",
+                period="Segundo semestre 2027",
+                start_date="27-07-2027",
+                cutoff="15-10-2027",
+                calificaciones_path=str(calif_p),
+                asistencia_estudiantes_path=str(att_p),
+            )
+            rep = bundle["report"]
+            det = bundle["details"]
+            self.assertEqual(len(rep["students"]), 3)
+            self.assertIsNone(rep["positive"])
+            self.assertIsNone(rep["negative"])
+            self.assertIsNone(det["tardies_summary"])
+
+            by_name = {s["name"]: s for s in det["students_detail"]}
+            self.assertEqual(by_name["Araya Soto Camila"]["attendance"], 0.0)
+            self.assertEqual(by_name["Araya Soto Camila"]["att_status_kind"], "verified")
+            self.assertIsNone(by_name["Bustos Mora Diego"]["attendance"])
+            self.assertEqual(by_name["Bustos Mora Diego"]["att_status_kind"], "empty_cell")
+            self.assertIsNone(by_name["Campos Ruiz Elena"]["attendance"])
+            self.assertEqual(by_name["Campos Ruiz Elena"]["att_status_kind"], "unmatched")
+            # Missing annotations/tardies/absences sheets must yield None, not 0
+            self.assertIsNone(by_name["Araya Soto Camila"]["tardies"])
+            self.assertIsNone(by_name["Araya Soto Camila"]["positive"])
+            self.assertIsNone(by_name["Araya Soto Camila"]["absences"])
+
+    def test_homonyms_isolation_and_run_disambiguation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            calif_p = Path(tmp) / "calif.xlsx"
+            att_no_run = Path(tmp) / "att_no_run.xlsx"
+            att_with_run = Path(tmp) / "att_with_run.xlsx"
+            _make_calif_xlsx(
+                calif_p,
+                course="5° Básico A",
+                period="Primer semestre 2027",
+                x_tag="X1",
+                rows=[
+                    (1, "21111111-1", "Perez Soto Juan", 6.4, False),
+                    (2, "22222222-2", "Perez Soto Juan", 5.2, False),
+                ],
+            )
+            _make_att_students_xlsx(
+                att_no_run,
+                [("Perez Soto Juan", 95, ""), ("Perez Soto Juan", 72, "")],
+                include_run=False,
+            )
+            b_amb = lirmi_exports.build_jefatura_bundle(
+                course="5° Básico A",
+                period="Primer semestre 2027",
+                start_date="04-03-2027",
+                cutoff="03-07-2027",
+                calificaciones_path=str(calif_p),
+                asistencia_estudiantes_path=str(att_no_run),
+            )
+            for s in b_amb["details"]["students_detail"]:
+                self.assertEqual(s["att_status_kind"], "ambiguous")
+                self.assertIsNone(s["attendance"])
+            self.assertIn("Perez Soto Juan", b_amb["details"]["reconciliation"]["ambiguities"])
+
+            _make_att_students_xlsx(
+                att_with_run,
+                [("Perez Soto Juan", 95, "21111111-1"), ("Perez Soto Juan", 72, "22222222-2")],
+                include_run=True,
+            )
+            b_ok = lirmi_exports.build_jefatura_bundle(
+                course="5° Básico A",
+                period="Primer semestre 2027",
+                start_date="04-03-2027",
+                cutoff="03-07-2027",
+                calificaciones_path=str(calif_p),
+                asistencia_estudiantes_path=str(att_with_run),
+            )
+            vals = [s["attendance"] for s in b_ok["details"]["students_detail"]]
+            self.assertEqual(vals, [95.0, 72.0])
+
+    def test_x1_x2_xf_verification_and_period_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            calif_annual = Path(tmp) / "calif_annual.xlsx"
+            calif_s2 = Path(tmp) / "calif_s2.xlsx"
+            _make_calif_xlsx(calif_annual, course="7° Básico A", period="Año completo 2027", annual=True)
+            b_ann = lirmi_exports.build_jefatura_bundle(
+                course="7° Básico A",
+                period="Año completo 2027",
+                start_date="04-03-2027",
+                cutoff="15-12-2027",
+                calificaciones_path=str(calif_annual),
+            )
+            self.assertTrue(b_ann["details"]["is_annual"])
+            self.assertTrue(b_ann["details"]["reconciliation"]["period_verified"])
+            self.assertEqual(b_ann["details"]["students_detail"][0]["grade_s1"], 5.9)
+            self.assertEqual(b_ann["details"]["students_detail"][0]["grade_s2"], 6.3)
+
+            _make_calif_xlsx(calif_s2, course="7° Básico A", period="Segundo semestre 2027", x_tag="X2")
+            b_mis = lirmi_exports.build_jefatura_bundle(
+                course="7° Básico A",
+                period="Primer semestre 2027",
+                start_date="04-03-2027",
+                cutoff="03-07-2027",
+                calificaciones_path=str(calif_s2),
+            )
+            self.assertFalse(b_mis["details"]["reconciliation"]["period_verified"])
+
+    def test_course_resolution_and_date_validation_without_silent_fallback(self) -> None:
+        self.assertIsNone(jefatura_cdp_sync._resolve_course_id("", []))
+        res_empty = jefatura_cdp_sync.sync_jefatura_fast_cdp(tempfile.gettempdir(), course="")
+        self.assertEqual(res_empty["status"], "COURSE_NOT_RESOLVED")
+
+        res_bad_dates = jefatura_cdp_sync.sync_jefatura_fast_cdp(
+            tempfile.gettempdir(),
+            course="6° Básico A",
+            period="Segundo semestre 2027",
+            start_date="20-08-2027",
+            cutoff="01-08-2027",
+        )
+        self.assertEqual(res_bad_dates["status"], "INVALID_DATE_RANGE")
+
+    def test_draft_preserves_warnings_backup_restore_and_critical_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_data, old_state, old_det, old_set = (
+                app_server.DATA_DIR,
+                app_server.STATE_FILE,
+                app_server.DETAILS_FILE,
+                app_server.SETTINGS_FILE,
+            )
+            try:
+                app_server.DATA_DIR = tmp
+                app_server.STATE_FILE = os.path.join(tmp, "current_report.json")
+                app_server.DETAILS_FILE = os.path.join(tmp, "current_details.json")
+                app_server.SETTINGS_FILE = os.path.join(tmp, "settings.json")
+
+                calif_p = Path(tmp) / "calif.xlsx"
+                _make_calif_xlsx(calif_p, course="3° Básico A", period="Segundo semestre 2027", x_tag="X2")
+                # Force a course mismatch critical warning
+                parsed = lirmi_exports.build_jefatura_bundle(
+                    course="4° Básico A",
+                    period="Segundo semestre 2027",
+                    start_date="27-07-2027",
+                    cutoff="10-12-2027",
+                    calificaciones_path=str(calif_p),
+                )
+                app_server._save_state(
+                    parsed["report"],
+                    is_demo=False,
+                    source_label="Lirmi CDP rápido (1.1s)",
+                    sync_meta={"warnings": parsed["warnings"], "sources_detected": {"folder": tmp, "files_scanned": 1, "grades_file": "calif.xlsx", "attendance_file": None, "annotations_file": None}},
+                    details=parsed["details"],
+                )
+
+                edited = json.loads(json.dumps(parsed["report"]))
+                edited["students"].append({"name": "Nuevo Alumno Demo", "grade": 5.5, "attendance": 90})
+                draft_res = app_server.save_jefatura_draft(edited).structuredContent
+                self.assertTrue(draft_res["has_manual_edits"])
+                self.assertTrue(draft_res["details_stale"])
+                self.assertGreater(len(draft_res["sync_meta"]["warnings"]), 0)
+                self.assertTrue(draft_res["export_readiness"]["has_critical"])
+
+                with self.assertRaises(ValueError):
+                    app_server.generate_jefatura_ppts(out_dir=tmp, allow_critical=False)
+
+                restored = app_server.restore_official_report().structuredContent
+                self.assertFalse(restored["has_manual_edits"])
+                self.assertFalse(restored["details_stale"])
+                self.assertEqual(len(restored["report"]["students"]), 1)
+
+                # Save a second report, confirm backup can restore first
+                rep2 = json.loads(json.dumps(parsed["report"]))
+                rep2["course"] = "8° Básico A"
+                app_server.load_jefatura_json(data=rep2)
+                snap_res = app_server.restore_last_valid_snapshot().structuredContent
+                self.assertEqual(snap_res["report"]["course"], "4° Básico A")
+
+                # Scoped clear ("downloads") keeps active session intact
+                dl_dir = Path(tmp) / "cdp_latest_exports"
+                dl_dir.mkdir()
+                (dl_dir / "temp.xlsx").write_bytes(b"test")
+                after_dl = app_server.clear_jefatura_data(scope="downloads").structuredContent
+                self.assertTrue(after_dl["has_data"])
+                self.assertEqual(after_dl["downloads_count"], 0)
+            finally:
+                app_server.DATA_DIR = old_data
+                app_server.STATE_FILE = old_state
+                app_server.DETAILS_FILE = old_det
+                app_server.SETTINGS_FILE = old_set
+
+    def test_generar_cjs_pptx_ties_null_and_long_names(self) -> None:
+        node_exe = app_paths.find_node()
+        if not node_exe:
+            self.skipTest("Node.js not available")
+        script = app_paths.get_bundle_dir() / "skills" / "lirmi-jefatura-ppt" / "scripts" / "generar.cjs"
+        students = [
+            {
+                "name": "Estudiante Ficticio Con Nombre Muy Extenso Para Comprobar Ajuste Automatico 01",
+                "grade": 7.0 if i == 0 else (6.0 if i >= 9 else round(6.9 - i * 0.1, 1)),
+                "attendance": 0 if i == 11 else (None if i == 10 else 95),
+            }
+            for i in range(12)
+        ]
+        payload = {
+            "course": "6° Básico A",
+            "period": "Segundo semestre 2027",
+            "cutoff": "16-12-2027",
+            "classGrade": 6.1,
+            "classAttendance": None,
+            "positive": 15,
+            "negative": 4,
+            "students": students,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            in_json = Path(tmp) / "in.json"
+            out_dir = Path(tmp) / "out"
+            in_json.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            proc = subprocess.run([node_exe, str(script), str(in_json), str(out_dir)], capture_output=True, text=True, check=True)
+            files = [Path(line.strip()) for line in proc.stdout.splitlines() if line.strip()]
+            self.assertEqual(len(files), 2)
+            for p in files:
+                self.assertTrue(p.is_file())
+                with zipfile.ZipFile(p, "r") as zf:
+                    slide_xmls = [n for n in zf.namelist() if n.startswith("ppt/slides/slide") and n.endswith(".xml")]
+                    all_text = "\n".join(zf.read(n).decode("utf-8", errors="ignore") for n in slide_xmls)
+                    self.assertIn("Sin dato", all_text)
+                    self.assertIn("Estudiante Ficticio Con Nombre Muy Extenso", all_text)
 
 
 if __name__ == "__main__":

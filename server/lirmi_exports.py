@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 import csv
 from datetime import datetime
+import hashlib
 import os
 import re
 import unicodedata
@@ -13,7 +14,7 @@ from typing import Any
 import openpyxl
 import xlrd
 
-SANTA_MARIA_2026_COURSES = [
+DEFAULT_COURSES_CATALOG = [
     {"name": "Primer Nivel Transición A", "short": "NT1", "grupo_id": 250894},
     {"name": "Segundo Nivel Transición A", "short": "NT2", "grupo_id": 250895},
     {"name": "1° Básico A", "short": "1° Básico", "grupo_id": 250896},
@@ -25,6 +26,7 @@ SANTA_MARIA_2026_COURSES = [
     {"name": "7° Básico A", "short": "7° Básico", "grupo_id": 250900},
     {"name": "8° Básico A", "short": "8° Básico", "grupo_id": 250893},
 ]
+SANTA_MARIA_2026_COURSES = DEFAULT_COURSES_CATALOG
 
 SUPPORTED_EXTS = (".xls", ".xlsx", ".csv")
 
@@ -46,6 +48,75 @@ def norm_name(val: Any) -> str:
 def name_token_key(val: Any) -> str:
     tokens = sorted(norm_name(val).split())
     return " ".join(tokens)
+
+
+def hash_run(val: Any) -> str:
+    """Hash Chilean RUN/RUT locally so homonyms disambiguate without storing raw RUNs."""
+    cleaned = re.sub(r"[^0-9K]", "", str(val or "").upper())
+    if len(cleaned) < 6:
+        return ""
+    digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:12]
+    return f"runh:{digest}"
+
+
+def _student_identity_key(raw_name: str, run_hash: str = "", occurrence: int = 1) -> str:
+    if run_hash:
+        return run_hash
+    base = norm_name(raw_name) or "SIN_NOMBRE"
+    return f"name:{base}#{occurrence}" if occurrence > 1 else f"name:{base}"
+
+
+class _StudentLookupIndex:
+    """Ambiguity-safe lookup index supporting hashed RUN, exact normalized name, and token key."""
+
+    def __init__(self) -> None:
+        self.by_run: dict[str, list[dict[str, Any]]] = {}
+        self.by_exact: dict[str, list[dict[str, Any]]] = {}
+        self.by_tokens: dict[str, list[dict[str, Any]]] = {}
+        self.rows_read: int = 0
+        self.duplicates: list[str] = []
+        self._seen_names: Counter[str] = Counter()
+
+    def add(self, raw_name: str, payload: dict[str, Any], run_hash: str = "") -> None:
+        self.rows_read += 1
+        exact = norm_name(raw_name)
+        tokens = name_token_key(raw_name)
+        if exact:
+            self._seen_names[exact] += 1
+            if self._seen_names[exact] == 2:
+                self.duplicates.append(raw_name)
+        item = {"raw_name": raw_name, "run_hash": run_hash, "payload": payload}
+        if run_hash:
+            self.by_run.setdefault(run_hash, []).append(item)
+        if exact:
+            self.by_exact.setdefault(exact, []).append(item)
+        if tokens:
+            self.by_tokens.setdefault(tokens, []).append(item)
+
+    def resolve(self, raw_name: str, run_hash: str = "") -> tuple[str, dict[str, Any] | None]:
+        """Return (status, payload) where status in {'verified', 'unmatched', 'ambiguous'}."""
+        if run_hash:
+            matches = self.by_run.get(run_hash, [])
+            if len(matches) == 1:
+                return "verified", matches[0]["payload"]
+            if len(matches) > 1:
+                return "ambiguous", None
+
+        exact = norm_name(raw_name)
+        if exact and exact in self.by_exact:
+            matches = self.by_exact[exact]
+            if len(matches) == 1:
+                return "verified", matches[0]["payload"]
+            return "ambiguous", None
+
+        tokens = name_token_key(raw_name)
+        if tokens and tokens in self.by_tokens:
+            matches = self.by_tokens[tokens]
+            if len(matches) == 1:
+                return "verified", matches[0]["payload"]
+            return "ambiguous", None
+
+        return "unmatched", None
 
 
 def _course_matches(candidate: Any, target: str) -> bool:
@@ -247,6 +318,16 @@ def parse_calificaciones_xlsx(path: str) -> dict[str, Any]:
         if hdr_row_idx is None:
             raise ValueError("No se encontró la cabecera de estudiantes en la planilla de calificaciones.")
 
+        # Detect optional RUN/RUT column and name column dynamically around headers
+        run_col: int | None = None
+        name_col: int = 3
+        for col_i in range(1, min(10, ws.max_column + 1)):
+            h_norm = norm_text(ws.cell(hdr_row_idx, col_i).value)
+            if h_norm in ("run", "rut", "run estudiante", "rut estudiante"):
+                run_col = col_i
+            elif "estudiante" in h_norm or h_norm in ("nombre", "nombre completo", "alumno"):
+                name_col = col_i
+
         # Collect subject titles from the 1 or 2 rows above hdr_row_idx (Annual has row 14=subject, row 15=semester/Promedios)
         merged_map: dict[int, str] = {}
         candidate_rows = [r for r in (hdr_row_idx - 2, hdr_row_idx - 1) if r >= 1]
@@ -328,14 +409,17 @@ def parse_calificaciones_xlsx(path: str) -> dict[str, Any]:
             overall_col = x_cols[-1][0]
 
         subjects_clean: list[str] = [lbl for _, lbl in subject_cols]
+        detected_x_tags: list[str] = sorted({h for _, h, _ in x_cols})
         students: list[dict[str, Any]] = []
         withdrawn: list[str] = []
+        name_counts: Counter[str] = Counter()
+        duplicate_names: list[str] = []
 
         for r in range(hdr_row_idx + 1, ws.max_row + 1):
             n_val = ws.cell(r, 1).value
             if not isinstance(n_val, (int, float)):
                 break
-            cell_name = ws.cell(r, 3)
+            cell_name = ws.cell(r, name_col)
             raw_name = str(cell_name.value or "").strip()
             if not raw_name:
                 continue
@@ -345,6 +429,14 @@ def parse_calificaciones_xlsx(path: str) -> dict[str, Any]:
             if is_strike or (font_rgb.endswith("FF0000") and is_strike):
                 withdrawn.append(raw_name)
                 continue
+
+            raw_run = ws.cell(r, run_col).value if run_col else None
+            r_hash = hash_run(raw_run)
+            n_key = norm_name(raw_name)
+            name_counts[n_key] += 1
+            if name_counts[n_key] == 2:
+                duplicate_names.append(raw_name)
+            st_key = _student_identity_key(raw_name, r_hash, name_counts[n_key])
 
             overall_grade = _parse_number(ws.cell(r, overall_col).value, 1.0, 7.0)
             s1_grade = _parse_number(ws.cell(r, overall_s1_col).value, 1.0, 7.0) if overall_s1_col else None
@@ -364,6 +456,8 @@ def parse_calificaciones_xlsx(path: str) -> dict[str, Any]:
             students.append(
                 {
                     "n_lista": int(n_val),
+                    "student_key": st_key,
+                    "run_hash": r_hash,
                     "name": raw_name,
                     "grade": overall_grade,
                     "grade_s1": s1_grade,
@@ -377,10 +471,13 @@ def parse_calificaciones_xlsx(path: str) -> dict[str, Any]:
             "period": period,
             "cutoff": cutoff,
             "is_annual": is_annual,
+            "x_tags": detected_x_tags,
             "class_grade": class_grade,
             "subjects": subjects_clean,
             "students": students,
             "withdrawn": withdrawn,
+            "duplicates": duplicate_names,
+            "has_run": run_col is not None,
         }
     finally:
         wb.close()
@@ -405,32 +502,54 @@ def parse_asistencia_cursos_xlsx(path: str, course_name: str) -> float | None:
     return None
 
 
-def parse_asistencia_estudiantes_xlsx(path: str) -> dict[str, dict[str, Any]]:
-    """Parse Ranking_de_asistencia_estudiantes.xlsx keyed by normalized name."""
+def parse_asistencia_estudiantes_xlsx(path: str) -> dict[str, Any]:
+    """Parse Ranking_de_asistencia_estudiantes.xlsx with ambiguity tracking."""
     rows = _read_table_rows(path)
     out: dict[str, dict[str, Any]] = {}
+    index = _StudentLookupIndex()
     if not rows:
-        return out
+        return {"by_student": out, "index": index, "rows_read": 0, "unique_students": 0, "duplicates": [], "items": []}
     hdr = _find_header_row(rows)
     if hdr:
         h_idx, headers = hdr
     else:
         h_idx, headers = 0, [norm_text(c) for c in rows[0]]
     idx_name = _col_index(headers, ("estudiante", "nombre", "alumno"), ("estudiante", "nombre")) or 0
+    idx_run = _col_index(headers, ("run", "rut", "run estudiante", "rut estudiante"), ("run", "rut"))
     idx_att = _col_index(headers, ("porcentaje asistencia", "asistencia", "% asistencia"), ("asistencia", "porcentaje")) or 2
     idx_tipo = _col_index(headers, ("tipo asistencia", "estado"), ("tipo",))
+    items: list[dict[str, Any]] = []
     for row in rows[h_idx + 1 :]:
         if idx_name >= len(row):
             continue
         raw_name = str(row[idx_name] or "").strip()
-        if not raw_name:
+        if not raw_name or _is_summary_row(raw_name):
             continue
-        pct = _parse_number(row[idx_att], 0.0, 100.0) if idx_att < len(row) else None
+        raw_cell = row[idx_att] if idx_att < len(row) else None
+        pct = _parse_number(raw_cell, 0.0, 100.0)
+        cell_state = "verified" if pct is not None else "empty_cell"
         status = str(row[idx_tipo] or "").strip() if (idx_tipo is not None and idx_tipo < len(row)) else ""
-        entry = {"name": raw_name, "attendance": pct, "status": status}
+        r_hash = hash_run(row[idx_run]) if (idx_run is not None and idx_run < len(row)) else ""
+        entry = {
+            "name": raw_name,
+            "run_hash": r_hash,
+            "attendance": pct,
+            "cell_state": cell_state,
+            "status": status,
+        }
+        items.append(entry)
+        index.add(raw_name, entry, run_hash=r_hash)
         out[norm_name(raw_name)] = entry
         out[name_token_key(raw_name)] = entry
-    return out
+    return {
+        "by_student": out,
+        "index": index,
+        "items": items,
+        "rows_read": index.rows_read,
+        "unique_students": len({norm_name(x["name"]) + "|" + x["run_hash"] for x in items}),
+        "duplicates": index.duplicates,
+        "has_run": idx_run is not None,
+    }
 
 
 def parse_detalle_inasistencias_xlsx(path: str, course_name: str = "") -> dict[str, Any]:
@@ -442,6 +561,7 @@ def parse_detalle_inasistencias_xlsx(path: str, course_name: str = "") -> dict[s
         header_raw = next(rows_iter, ())
         headers = [norm_text(c) for c in header_raw]
         i_cur = _col_index(headers, ("curso",), ("curso",))
+        i_run = _col_index(headers, ("run", "rut", "run estudiante", "rut estudiante"), ("run", "rut"))
         i_pat = _col_index(headers, ("apellido paterno",), ("paterno",))
         i_mat = _col_index(headers, ("apellido materno",), ("materno",))
         i_nom = _col_index(headers, ("nombres", "nombre"), ("nombre",))
@@ -449,9 +569,10 @@ def parse_detalle_inasistencias_xlsx(path: str, course_name: str = "") -> dict[s
         i_mot = _col_index(headers, ("motivo justificacion", "motivo"), ("motivo",))
         i_jus = _col_index(headers, ("justificado por",), ("justificado",))
 
-        by_student: dict[str, dict[str, int]] = {}
+        grouped: dict[str, dict[str, Any]] = {}
         motives_counter: Counter[str] = Counter()
         records: list[dict[str, str]] = []
+        rows_read = 0
 
         for r in rows_iter:
             if not r or not any(r):
@@ -464,10 +585,12 @@ def parse_detalle_inasistencias_xlsx(path: str, course_name: str = "") -> dict[s
             full_name = " ".join(p for p in (pat, mat, nom) if p).strip()
             if not full_name:
                 continue
+            rows_read += 1
 
             fec = str(r[i_fec] or "").strip() if (i_fec is not None and i_fec < len(r)) else ""
             mot = str(r[i_mot] or "").strip() if (i_mot is not None and i_mot < len(r)) else ""
             jus_by = str(r[i_jus] or "").strip() if (i_jus is not None and i_jus < len(r)) else ""
+            r_hash = hash_run(r[i_run]) if (i_run is not None and i_run < len(r)) else ""
 
             mot_norm = norm_text(mot)
             is_just = bool(mot)
@@ -476,29 +599,31 @@ def parse_detalle_inasistencias_xlsx(path: str, course_name: str = "") -> dict[s
 
             motives_counter[mot or "Sin justificar"] += 1
 
-            for k in (norm_name(full_name), name_token_key(full_name)):
-                bucket = by_student.setdefault(
-                    k,
-                    {
-                        "absences": 0,
-                        "medical_leaves": 0,
-                        "medical_appts": 0,
-                        "justified_other": 0,
-                        "justified_total": 0,
-                        "unjustified": 0,
-                    },
-                )
-                bucket["absences"] += 1
-                if is_just:
-                    bucket["justified_total"] += 1
-                    if is_med_lic:
-                        bucket["medical_leaves"] += 1
-                    elif is_med_cita:
-                        bucket["medical_appts"] += 1
-                    else:
-                        bucket["justified_other"] += 1
+            gkey = r_hash or norm_name(full_name)
+            bucket = grouped.setdefault(
+                gkey,
+                {
+                    "raw_name": full_name,
+                    "run_hash": r_hash,
+                    "absences": 0,
+                    "medical_leaves": 0,
+                    "medical_appts": 0,
+                    "justified_other": 0,
+                    "justified_total": 0,
+                    "unjustified": 0,
+                },
+            )
+            bucket["absences"] += 1
+            if is_just:
+                bucket["justified_total"] += 1
+                if is_med_lic:
+                    bucket["medical_leaves"] += 1
+                elif is_med_cita:
+                    bucket["medical_appts"] += 1
                 else:
-                    bucket["unjustified"] += 1
+                    bucket["justified_other"] += 1
+            else:
+                bucket["unjustified"] += 1
 
             records.append(
                 {
@@ -511,9 +636,21 @@ def parse_detalle_inasistencias_xlsx(path: str, course_name: str = "") -> dict[s
                 }
             )
 
+        index = _StudentLookupIndex()
+        by_student: dict[str, dict[str, int]] = {}
+        for g in grouped.values():
+            index.add(g["raw_name"], g, run_hash=g["run_hash"])
+            by_student[norm_name(g["raw_name"])] = g
+            by_student[name_token_key(g["raw_name"])] = g
+
         records.sort(key=lambda x: x.get("date", ""), reverse=True)
         return {
             "by_student": by_student,
+            "index": index,
+            "rows_read": rows_read,
+            "unique_students": len(grouped),
+            "duplicates": index.duplicates,
+            "has_run": i_run is not None,
             "motives_breakdown": [{"motivo": m, "count": c} for m, c in motives_counter.most_common()],
             "records": records,
         }
@@ -594,8 +731,11 @@ def parse_registros_cursos_xlsx(path: str, course_name: str) -> dict[str, Any]:
                         }
                         break
 
+        grouped_students: dict[str, dict[str, Any]] = {}
         by_student: dict[str, dict[str, int]] = {}
         records: list[dict[str, str]] = []
+        rows_read = 0
+        has_run = False
 
         detail_sheet = "Hoja 2" if "Hoja 2" in wb.sheetnames else (wb.sheetnames[1] if len(wb.sheetnames) > 1 else None)
         if detail_sheet:
@@ -603,6 +743,7 @@ def parse_registros_cursos_xlsx(path: str, course_name: str) -> dict[str, Any]:
             rows_iter = ws2.iter_rows(values_only=True)
             header = [norm_text(c) for c in next(rows_iter, ())]
             i_cur = _col_index(header, ("curso",), ("curso",))
+            i_run = _col_index(header, ("run", "rut", "run estudiante", "rut estudiante"), ("run", "rut"))
             i_nom = _col_index(header, ("nombre estudiante", "nombre"), ("nombre estudiante",))
             i_pat = _col_index(header, ("apellido paterno",), ("paterno",))
             i_mat = _col_index(header, ("apellido materno",), ("materno",))
@@ -614,14 +755,17 @@ def parse_registros_cursos_xlsx(path: str, course_name: str) -> dict[str, Any]:
             i_cat = _col_index(header, ("categoria",), ("categoria",))
             i_det = _col_index(header, ("detalle",), ("detalle",))
             i_acu = _col_index(header, ("acuerdos",), ("acuerdo",))
+            has_run = i_run is not None
 
             for r in rows_iter:
                 if i_cur is None or i_cur >= len(r) or not _course_matches(r[i_cur], course_name):
                     continue
+                rows_read += 1
                 n_est = str(r[i_nom] or "").strip() if (i_nom is not None and i_nom < len(r)) else ""
                 a_pat = str(r[i_pat] or "").strip() if (i_pat is not None and i_pat < len(r)) else ""
                 a_mat = str(r[i_mat] or "").strip() if (i_mat is not None and i_mat < len(r)) else ""
                 full_name = " ".join(part for part in (a_pat, a_mat, n_est) if part).strip() or "Registro general del curso"
+                r_hash = hash_run(r[i_run]) if (i_run is not None and i_run < len(r)) else ""
 
                 tipo_raw = str(r[i_tip] or "").strip() if (i_tip is not None and i_tip < len(r)) else ""
                 tipo_norm = norm_text(tipo_raw)
@@ -635,12 +779,21 @@ def parse_registros_cursos_xlsx(path: str, course_name: str) -> dict[str, Any]:
                     kind = "observations"
 
                 if full_name != "Registro general del curso":
-                    for k in (norm_name(full_name), name_token_key(full_name)):
-                        bucket = by_student.setdefault(
-                            k, {"total": 0, "positive": 0, "negative": 0, "observations": 0, "interviews": 0}
-                        )
-                        bucket["total"] += 1
-                        bucket[kind] += 1
+                    gkey = r_hash or norm_name(full_name)
+                    bucket = grouped_students.setdefault(
+                        gkey,
+                        {
+                            "raw_name": full_name,
+                            "run_hash": r_hash,
+                            "total": 0,
+                            "positive": 0,
+                            "negative": 0,
+                            "observations": 0,
+                            "interviews": 0,
+                        },
+                    )
+                    bucket["total"] += 1
+                    bucket[kind] += 1
 
                 fecha_raw = str(r[i_fec] or "").strip() if (i_fec is not None and i_fec < len(r)) else ""
                 records.append(
@@ -667,6 +820,12 @@ def parse_registros_cursos_xlsx(path: str, course_name: str) -> dict[str, Any]:
                     "interviews": sum(1 for x in records if x["kind"] == "interviews"),
                 }
 
+        index = _StudentLookupIndex()
+        for g in grouped_students.values():
+            index.add(g["raw_name"], g, run_hash=g["run_hash"])
+            by_student[norm_name(g["raw_name"])] = g
+            by_student[name_token_key(g["raw_name"])] = g
+
         def _date_sort_key(rec: dict[str, str]) -> tuple[int, int, int]:
             m = re.match(r"^(\d{2})[-/](\d{2})[-/](\d{4})", rec.get("date", ""))
             if m:
@@ -675,8 +834,14 @@ def parse_registros_cursos_xlsx(path: str, course_name: str) -> dict[str, Any]:
 
         records.sort(key=_date_sort_key, reverse=True)
         return {
-            "course_totals": course_totals,
+            "found_hoja1": found_hoja1,
+            "course_totals": course_totals if (found_hoja1 or records) else {"total": None, "positive": None, "negative": None, "observations": None, "interviews": None},
             "by_student": by_student,
+            "index": index,
+            "rows_read": rows_read,
+            "unique_students": len(grouped_students),
+            "duplicates": index.duplicates,
+            "has_run": has_run,
             "records": records,
         }
     finally:
@@ -718,8 +883,9 @@ def parse_atrasos_estudiantes_xlsx(path: str) -> dict[str, Any]:
     rows = _read_table_rows(path)
     summary: dict[str, str] = {}
     by_student: dict[str, dict[str, Any]] = {}
+    index = _StudentLookupIndex()
     if not rows:
-        return {"summary": summary, "by_student": by_student}
+        return {"summary": summary, "by_student": by_student, "index": index, "rows_read": 0, "unique_students": 0, "duplicates": [], "has_run": False}
 
     hdr = None
     for idx, row in enumerate(rows[:25]):
@@ -734,9 +900,10 @@ def parse_atrasos_estudiantes_xlsx(path: str) -> dict[str, Any]:
             break
 
     if not hdr:
-        return {"summary": summary, "by_student": by_student}
+        return {"summary": summary, "by_student": by_student, "index": index, "rows_read": 0, "unique_students": 0, "duplicates": [], "has_run": False}
     h_idx, headers = hdr
     i_est = _col_index(headers, ("estudiante", "nombre", "alumno"), ("estudiante", "nombre")) or 0
+    i_run = _col_index(headers, ("run", "rut", "run estudiante", "rut estudiante"), ("run", "rut"))
     i_tot = _col_index(headers, ("total de atrasos", "total atrasos"), ("total",))
     i_jus = _col_index(headers, ("atrasos justificados", "justificados"), ("justificad",))
     i_tie = _col_index(headers, ("tiempo acumulado",), ("tiempo",))
@@ -745,22 +912,33 @@ def parse_atrasos_estudiantes_xlsx(path: str) -> dict[str, Any]:
         if i_est >= len(row):
             continue
         raw_name = str(row[i_est] or "").strip()
-        if not raw_name:
+        if not raw_name or _is_summary_row(raw_name):
             continue
+        r_hash = hash_run(row[i_run]) if (i_run is not None and i_run < len(row)) else ""
         tot = (_parse_int(row[i_tot]) if i_tot is not None and i_tot < len(row) else 0) or 0
         jus_raw = str(row[i_jus] or "").strip() if (i_jus is not None and i_jus < len(row)) else "0"
         jus_num = _parse_int(jus_raw) or 0
         t_str = str(row[i_tie] or "").strip() if (i_tie is not None and i_tie < len(row)) else "0 minutos"
         entry = {
             "name": raw_name,
+            "run_hash": r_hash,
             "tardies": tot,
             "justified": jus_num,
             "justified_label": jus_raw,
             "accumulated_time": t_str,
         }
+        index.add(raw_name, entry, run_hash=r_hash)
         by_student[norm_name(raw_name)] = entry
         by_student[name_token_key(raw_name)] = entry
-    return {"summary": summary, "by_student": by_student}
+    return {
+        "summary": summary,
+        "by_student": by_student,
+        "index": index,
+        "rows_read": index.rows_read,
+        "unique_students": len(index.by_exact),
+        "duplicates": index.duplicates,
+        "has_run": i_run is not None,
+    }
 
 
 def parse_riesgo_repitencia_xlsx(path: str) -> dict[str, Any]:
@@ -768,8 +946,9 @@ def parse_riesgo_repitencia_xlsx(path: str) -> dict[str, Any]:
     rows = _read_table_rows(path)
     items: list[dict[str, Any]] = []
     by_student: dict[str, dict[str, Any]] = {}
+    index = _StudentLookupIndex()
     if not rows:
-        return {"items": items, "by_student": by_student}
+        return {"items": items, "by_student": by_student, "index": index, "rows_read": 0, "unique_students": 0, "duplicates": [], "has_run": False}
 
     hdr = _find_header_row(rows)
     if hdr:
@@ -777,6 +956,7 @@ def parse_riesgo_repitencia_xlsx(path: str) -> dict[str, Any]:
     else:
         h_idx, headers = 0, [norm_text(c) for c in rows[0]]
     i_est = _col_index(headers, ("estudiante", "nombre", "alumno"), ("estudiante", "nombre")) or 0
+    i_run = _col_index(headers, ("run", "rut", "run estudiante", "rut estudiante"), ("run", "rut"))
     i_ins = _col_index(headers, ("asignaturas insuficientes",), ("insuficiente",))
     i_att = _col_index(headers, ("% de asistencia", "asistencia"), ("asistencia",))
     i_pro = _col_index(headers, ("promedio general", "promedio"), ("promedio",))
@@ -787,6 +967,7 @@ def parse_riesgo_repitencia_xlsx(path: str) -> dict[str, Any]:
         raw_name = str(row[i_est] or "").strip()
         if not raw_name:
             continue
+        r_hash = hash_run(row[i_run]) if (i_run is not None and i_run < len(row)) else ""
         ins_raw = str(row[i_ins] or "-").strip() if (i_ins is not None and i_ins < len(row)) else "-"
         att_val = _parse_number(row[i_att], 0.0, 100.0) if (i_att is not None and i_att < len(row)) else None
         if att_val is None and len(row) > 3:
@@ -797,19 +978,94 @@ def parse_riesgo_repitencia_xlsx(path: str) -> dict[str, Any]:
         alert_str = str(row[i_ale] or "").strip() if (i_ale is not None and i_ale < len(row)) else ""
         item = {
             "name": raw_name,
+            "run_hash": r_hash,
             "insufficient_subjects": ins_raw,
             "attendance": att_val,
             "average": avg_val,
             "alert": alert_str,
         }
         items.append(item)
+        index.add(raw_name, item, run_hash=r_hash)
         by_student[norm_name(raw_name)] = item
         by_student[name_token_key(raw_name)] = item
-    return {"items": items, "by_student": by_student}
+    return {
+        "items": items,
+        "by_student": by_student,
+        "index": index,
+        "rows_read": index.rows_read,
+        "unique_students": len(items),
+        "duplicates": index.duplicates,
+        "has_run": i_run is not None,
+    }
 
 
-def _lookup_student(mapping: dict[str, Any], name: str) -> Any:
-    return mapping.get(norm_name(name)) or mapping.get(name_token_key(name))
+def _resolve_from_parsed(
+    parsed_dict: dict[str, Any] | None,
+    st: dict[str, Any],
+    base_dup_names: set[str],
+    *,
+    expect_all_roster: bool = False,
+) -> tuple[str, dict[str, Any] | None]:
+    """Resolve a base student safely against a parsed Excel export without merging homonyms."""
+    if parsed_dict is None:
+        return "source_missing", None
+    idx: _StudentLookupIndex | None = parsed_dict.get("index")
+    if idx is None:
+        return "source_missing", None
+    run_hash = st.get("run_hash", "")
+    n_key = norm_name(st["name"])
+    if n_key in base_dup_names and not (run_hash and parsed_dict.get("has_run")):
+        return "ambiguous", None
+    status, payload = idx.resolve(st["name"], run_hash=run_hash)
+    if status == "unmatched" and not expect_all_roster:
+        return "no_events", None
+    return status, payload
+
+
+def _source_coverage_entry(
+    key: str,
+    label: str,
+    parsed_dict: dict[str, Any] | None,
+    *,
+    matched: int = 0,
+    unmatched_base: list[str] | None = None,
+    ambiguities: list[str] | None = None,
+    extra_in_source: list[str] | None = None,
+    withdrawn_count: int = 0,
+    status_override: str | None = None,
+) -> dict[str, Any]:
+    if parsed_dict is None:
+        return {
+            "key": key,
+            "label": label,
+            "present": False,
+            "status": status_override or "missing",
+            "rows_read": 0,
+            "unique_students": 0,
+            "matched": 0,
+            "unmatched_base": unmatched_base or [],
+            "extra_in_source": [],
+            "duplicates": [],
+            "ambiguities": [],
+            "withdrawn": withdrawn_count,
+        }
+    dups = list(parsed_dict.get("duplicates") or [])
+    ambs = list(ambiguities or [])
+    status = status_override or ("partial" if (dups or ambs or (unmatched_base or [])) else "ok")
+    return {
+        "key": key,
+        "label": label,
+        "present": True,
+        "status": status,
+        "rows_read": int(parsed_dict.get("rows_read", 0)),
+        "unique_students": int(parsed_dict.get("unique_students", 0)),
+        "matched": matched,
+        "unmatched_base": unmatched_base or [],
+        "extra_in_source": extra_in_source or [],
+        "duplicates": dups,
+        "ambiguities": ambs,
+        "withdrawn": withdrawn_count,
+    }
 
 
 def build_jefatura_bundle(
@@ -829,31 +1085,61 @@ def build_jefatura_bundle(
 ) -> dict[str, Any]:
     """Reconcile all official Lirmi Excel exports into report (PPTX-safe) + rich details."""
     warnings: list[str] = []
+    cur_year = datetime.now().year
 
     calif = parse_calificaciones_xlsx(calificaciones_path) if (calificaciones_path and os.path.isfile(calificaciones_path)) else None
     if not calif:
         warnings.append("No se pudo leer la planilla de calificaciones del curso.")
 
-    resolved_course = course.strip() or (calif["course_name"] if calif else "") or "6° Básico A"
-    resolved_period = period.strip() or (calif["period"] if calif else "") or "Segundo semestre 2026"
+    req_course = course.strip()
+    req_period = period.strip()
+    resolved_course = req_course or (calif["course_name"] if calif else "") or "Curso por confirmar"
+    resolved_period = req_period or (calif["period"] if calif else "") or f"Segundo semestre {cur_year}"
     resolved_cutoff = cutoff.strip() or (calif["cutoff"] if calif else "") or datetime.now().strftime("%d-%m-%Y")
+
+    course_verified = True
+    if not req_course and not (calif and calif.get("course_name")):
+        course_verified = False
+        warnings.append("No se pudo verificar el nombre oficial del curso.")
+    elif req_course and calif and calif.get("course_name") and not _course_matches(calif["course_name"], req_course):
+        course_verified = False
+        warnings.append(
+            f"El encabezado de calificaciones indica '{calif['course_name']}', distinto al curso solicitado '{req_course}'."
+        )
+
+    period_verified = True
+    if calif:
+        x_tags = set(calif.get("x_tags") or [])
+        p_low = norm_text(resolved_period)
+        if "primer" in p_low and "X1" not in x_tags:
+            period_verified = False
+            warnings.append(
+                f"Se solicitó '{resolved_period}', pero calificaciones solo contiene columnas {', '.join(sorted(x_tags)) or 'sin etiqueta X1'}."
+            )
+        elif "segundo" in p_low and "X2" not in x_tags:
+            period_verified = False
+            warnings.append(
+                f"Se solicitó '{resolved_period}', pero calificaciones solo contiene columnas {', '.join(sorted(x_tags)) or 'sin etiqueta X2'}."
+            )
+        elif any(k in p_low for k in ("anual", "completo", "todos")) and "XF" not in x_tags:
+            period_verified = False
+            warnings.append(
+                f"Se solicitó '{resolved_period}', pero calificaciones solo contiene columnas {', '.join(sorted(x_tags)) or 'sin etiqueta XF'}."
+            )
 
     class_grade = calif["class_grade"] if calif else None
 
-    class_att = (
-        parse_asistencia_cursos_xlsx(asistencia_cursos_path, resolved_course)
-        if (asistencia_cursos_path and os.path.isfile(asistencia_cursos_path))
-        else None
-    )
+    class_att_present = bool(asistencia_cursos_path and os.path.isfile(asistencia_cursos_path))
+    class_att = parse_asistencia_cursos_xlsx(asistencia_cursos_path, resolved_course) if class_att_present else None
     if class_att is None:
         warnings.append("No se obtuvo el porcentaje oficial de asistencia acumulada del curso.")
 
-    att_students = (
+    att_parsed = (
         parse_asistencia_estudiantes_xlsx(asistencia_estudiantes_path)
         if (asistencia_estudiantes_path and os.path.isfile(asistencia_estudiantes_path))
-        else {}
+        else None
     )
-    if not att_students:
+    if not att_parsed or not att_parsed.get("items"):
         warnings.append("No se obtuvo la planilla de asistencia por estudiante.")
 
     inas_detail = (
@@ -878,32 +1164,49 @@ def build_jefatura_bundle(
     atr_est = (
         parse_atrasos_estudiantes_xlsx(atrasos_estudiantes_path)
         if (atrasos_estudiantes_path and os.path.isfile(atrasos_estudiantes_path))
-        else {"summary": {}, "by_student": {}}
+        else None
     )
     riesgo = (
         parse_riesgo_repitencia_xlsx(riesgo_repitencia_path)
         if (riesgo_repitencia_path and os.path.isfile(riesgo_repitencia_path))
-        else {"items": [], "by_student": {}}
+        else None
     )
 
-    base_students = calif["students"] if calif else []
-    if not base_students and att_students:
-        seen_names: set[str] = set()
-        for entry in att_students.values():
+    base_students: list[dict[str, Any]] = list(calif["students"]) if calif else []
+    base_source = "calificaciones" if calif else "asistencia"
+    if not base_students and att_parsed and att_parsed.get("items"):
+        name_occ: Counter[str] = Counter()
+        for entry in att_parsed["items"]:
             nk = norm_name(entry["name"])
-            if nk in seen_names or entry["attendance"] is None:
-                continue
-            seen_names.add(nk)
-            base_students.append({"n_lista": len(base_students) + 1, "name": entry["name"], "grade": None, "subjects": {}})
+            name_occ[nk] += 1
+            base_students.append(
+                {
+                    "n_lista": len(base_students) + 1,
+                    "student_key": _student_identity_key(entry["name"], entry.get("run_hash", ""), name_occ[nk]),
+                    "run_hash": entry.get("run_hash", ""),
+                    "name": entry["name"],
+                    "grade": None,
+                    "subjects": {},
+                }
+            )
 
-    # Infer working days (D.T.) if we have Detalle_inasistencias + student attendance %
+    base_dup_names: set[str] = {norm_name(n) for n in (calif.get("duplicates") or [])} if calif else set()
+    if not calif and att_parsed:
+        base_dup_names = {norm_name(n) for n in (att_parsed.get("duplicates") or [])}
+    if base_dup_names:
+        warnings.append(
+            f"Nómina base con nombre(s) repetido(s): {', '.join(sorted(base_dup_names))}. Se evita cruce automático ambiguo sin RUN."
+        )
+
+    # Infer working days (D.T.) if we have Detalle_inasistencias + unambiguous student attendance %
     class_dt: int | None = None
     if inas_detail and base_students:
         pairs: list[tuple[float | None, int]] = []
         for st in base_students:
-            att_info = _lookup_student(att_students, st["name"]) or {}
-            abs_info = _lookup_student(inas_detail["by_student"], st["name"]) or {}
-            pairs.append((att_info.get("attendance"), abs_info.get("absences", 0)))
+            att_st, att_info = _resolve_from_parsed(att_parsed, st, base_dup_names, expect_all_roster=True)
+            abs_st, abs_info = _resolve_from_parsed(inas_detail, st, base_dup_names, expect_all_roster=False)
+            if att_st == "verified" and att_info and abs_st in ("verified", "no_events"):
+                pairs.append((att_info.get("attendance"), (abs_info or {}).get("absences", 0)))
         class_dt = _infer_working_days(pairs)
 
     students_ppt: list[dict[str, Any]] = []
@@ -917,53 +1220,118 @@ def build_jefatura_bundle(
     sum_just_total = 0
     sum_unjust = 0
 
+    att_matched, att_unmatched, att_ambiguous = 0, [], []
+    abs_matched, abs_ambiguous = 0, []
+    ann_matched, ann_ambiguous = 0, []
+    tar_matched, tar_ambiguous = 0, []
+    rsk_matched, rsk_ambiguous = 0, []
+
+    base_name_set = {norm_name(st["name"]) for st in base_students}
+    base_token_set = {name_token_key(st["name"]) for st in base_students}
+    withdrawn_set = {norm_name(w) for w in (calif["withdrawn"] if calif else [])}
+
     for st in base_students:
         sname = st["name"]
-        att_info = _lookup_student(att_students, sname) or {}
-        att_val = att_info.get("attendance")
-        att_status = att_info.get("status", "")
+        st_key = st.get("student_key") or _student_identity_key(sname, st.get("run_hash", ""))
 
-        abs_info = (_lookup_student(inas_detail["by_student"], sname) if inas_detail else None) or {
-            "absences": 0,
-            "medical_leaves": 0,
-            "medical_appts": 0,
-            "justified_other": 0,
-            "justified_total": 0,
-            "unjustified": 0,
-        }
-        inas_n = abs_info["absences"]
-        dt_st = _resolve_student_dt(att_val, inas_n, class_dt) if inas_detail else None
-        att_days = max(0, dt_st - inas_n) if dt_st is not None else None
+        # 1. Attendance per student
+        att_kind, att_info = _resolve_from_parsed(att_parsed, st, base_dup_names, expect_all_roster=True)
+        att_val: float | None = None
+        att_status = ""
+        if att_kind == "verified" and att_info is not None:
+            att_matched += 1
+            att_val = att_info.get("attendance")
+            att_status = att_info.get("status", "")
+            att_kind = att_info.get("cell_state", "verified") if att_val is None else "verified"
+        elif att_kind == "unmatched":
+            att_unmatched.append(sname)
+        elif att_kind == "ambiguous":
+            att_ambiguous.append(sname)
+
+        # 2. Absences detail per student (preserve None when source_missing or ambiguous!)
+        abs_kind, abs_raw = _resolve_from_parsed(inas_detail, st, base_dup_names, expect_all_roster=False)
+        abs_counts: dict[str, int | None]
+        if abs_kind == "verified" and abs_raw is not None:
+            abs_matched += 1
+            abs_counts = {
+                "absences": int(abs_raw["absences"]),
+                "medical_leaves": int(abs_raw["medical_leaves"]),
+                "medical_appts": int(abs_raw["medical_appts"]),
+                "justified_total": int(abs_raw["justified_total"]),
+                "unjustified": int(abs_raw["unjustified"]),
+            }
+        elif abs_kind == "no_events":
+            abs_counts = {"absences": 0, "medical_leaves": 0, "medical_appts": 0, "justified_total": 0, "unjustified": 0}
+        else:
+            if abs_kind == "ambiguous":
+                abs_ambiguous.append(sname)
+            abs_counts = {
+                "absences": None,
+                "medical_leaves": None,
+                "medical_appts": None,
+                "justified_total": None,
+                "unjustified": None,
+            }
+
+        inas_n = abs_counts["absences"]
+        dt_st = _resolve_student_dt(att_val, inas_n, class_dt) if (inas_detail and inas_n is not None) else None
+        att_days = max(0, dt_st - inas_n) if (dt_st is not None and inas_n is not None) else None
 
         att_with_med: float | None = None
         att_with_just: float | None = None
-        if dt_st and dt_st > 0 and att_days is not None:
-            med_recovered = min(dt_st, att_days + abs_info["medical_leaves"])
-            just_recovered = min(dt_st, att_days + abs_info["justified_total"])
+        if dt_st and dt_st > 0 and att_days is not None and abs_counts["medical_leaves"] is not None and abs_counts["justified_total"] is not None:
+            med_recovered = min(dt_st, att_days + abs_counts["medical_leaves"])
+            just_recovered = min(dt_st, att_days + abs_counts["justified_total"])
             att_with_med = round(100.0 * med_recovered / dt_st, 1)
             att_with_just = round(100.0 * just_recovered / dt_st, 1)
             sum_dt += dt_st
             sum_att_days += att_days
-            sum_abs += inas_n
-            sum_med_leaves += abs_info["medical_leaves"]
-            sum_med_appts += abs_info["medical_appts"]
-            sum_just_total += abs_info["justified_total"]
-            sum_unjust += abs_info["unjustified"]
+            sum_abs += inas_n or 0
+            sum_med_leaves += abs_counts["medical_leaves"]
+            sum_med_appts += abs_counts["medical_appts"] or 0
+            sum_just_total += abs_counts["justified_total"]
+            sum_unjust += abs_counts["unjustified"] or 0
 
-        ann_counts = (_lookup_student(reg["by_student"], sname) if reg else None) or {
-            "total": 0,
-            "positive": 0,
-            "negative": 0,
-            "observations": 0,
-            "interviews": 0,
-        }
-        tardy_info = _lookup_student(atr_est["by_student"], sname) or {
-            "tardies": 0,
-            "justified": 0,
-            "justified_label": "0",
-            "accumulated_time": "0 minutos",
-        }
-        risk_info = _lookup_student(riesgo["by_student"], sname)
+        # 3. Annotations per student
+        ann_kind, ann_raw = _resolve_from_parsed(reg, st, base_dup_names, expect_all_roster=False)
+        if ann_kind == "verified" and ann_raw is not None:
+            ann_matched += 1
+            ann_counts: dict[str, int | None] = {
+                "total": int(ann_raw["total"]),
+                "positive": int(ann_raw["positive"]),
+                "negative": int(ann_raw["negative"]),
+                "observations": int(ann_raw["observations"]),
+                "interviews": int(ann_raw["interviews"]),
+            }
+        elif ann_kind == "no_events":
+            ann_counts = {"total": 0, "positive": 0, "negative": 0, "observations": 0, "interviews": 0}
+        else:
+            if ann_kind == "ambiguous":
+                ann_ambiguous.append(sname)
+            ann_counts = {"total": None, "positive": None, "negative": None, "observations": None, "interviews": None}
+
+        # 4. Tardies per student
+        tar_kind, tar_raw = _resolve_from_parsed(atr_est, st, base_dup_names, expect_all_roster=False)
+        if tar_kind == "verified" and tar_raw is not None:
+            tar_matched += 1
+            tardy_info: dict[str, Any] = {
+                "tardies": int(tar_raw["tardies"]),
+                "justified": int(tar_raw["justified"]),
+                "accumulated_time": tar_raw["accumulated_time"],
+            }
+        elif tar_kind == "no_events":
+            tardy_info = {"tardies": 0, "justified": 0, "accumulated_time": "0 minutos"}
+        else:
+            if tar_kind == "ambiguous":
+                tar_ambiguous.append(sname)
+            tardy_info = {"tardies": None, "justified": None, "accumulated_time": ""}
+
+        # 5. Early repetition risk
+        rsk_kind, rsk_raw = _resolve_from_parsed(riesgo, st, base_dup_names, expect_all_roster=False)
+        if rsk_kind == "verified" and rsk_raw is not None:
+            rsk_matched += 1
+        elif rsk_kind == "ambiguous":
+            rsk_ambiguous.append(sname)
 
         students_ppt.append(
             {
@@ -975,19 +1343,22 @@ def build_jefatura_bundle(
         students_detail.append(
             {
                 "n_lista": st.get("n_lista"),
+                "student_key": st_key,
                 "name": sname,
                 "grade": st["grade"],
                 "grade_s1": st.get("grade_s1"),
                 "grade_s2": st.get("grade_s2"),
                 "attendance": att_val,
                 "attendance_status": att_status,
+                "att_status_kind": att_kind,
                 "working_days": dt_st,
                 "attended_days": att_days,
-                "absences": inas_n,
-                "medical_leaves": abs_info["medical_leaves"],
-                "medical_appts": abs_info["medical_appts"],
-                "justified_days": abs_info["justified_total"],
-                "unjustified_days": abs_info["unjustified"],
+                "absences": abs_counts["absences"],
+                "absences_status": abs_kind,
+                "medical_leaves": abs_counts["medical_leaves"],
+                "medical_appts": abs_counts["medical_appts"],
+                "justified_days": abs_counts["justified_total"],
+                "unjustified_days": abs_counts["unjustified"],
                 "attendance_with_medical": att_with_med,
                 "attendance_with_justified": att_with_just,
                 "subjects": st.get("subjects", {}),
@@ -996,15 +1367,123 @@ def build_jefatura_bundle(
                 "observations": ann_counts["observations"],
                 "interviews": ann_counts["interviews"],
                 "annotations_total": ann_counts["total"],
+                "annotations_status": ann_kind,
                 "tardies": tardy_info["tardies"],
                 "tardies_justified": tardy_info["justified"],
                 "tardies_time": tardy_info["accumulated_time"],
-                "risk_alert": risk_info["alert"] if risk_info else "",
-                "risk_insufficient": risk_info["insufficient_subjects"] if risk_info else "",
+                "tardies_status": tar_kind,
+                "risk_alert": rsk_raw["alert"] if rsk_raw else "",
+                "risk_insufficient": rsk_raw["insufficient_subjects"] if rsk_raw else "",
+                "risk_status": rsk_kind,
             }
         )
 
-    course_totals = reg["course_totals"] if reg else {"total": None, "positive": None, "negative": None, "observations": None, "interviews": None}
+    def _find_extra_names(parsed_dict: dict[str, Any] | None) -> list[str]:
+        if not parsed_dict or not parsed_dict.get("index"):
+            return []
+        extras: list[str] = []
+        seen_e: set[str] = set()
+        for group in parsed_dict["index"].by_exact.values():
+            for item in group:
+                raw_n = item["raw_name"]
+                nk = norm_name(raw_n)
+                tk = name_token_key(raw_n)
+                if nk in withdrawn_set or nk in base_name_set or tk in base_token_set:
+                    continue
+                if nk not in seen_e:
+                    seen_e.add(nk)
+                    extras.append(raw_n)
+        return extras
+
+    att_extras = _find_extra_names(att_parsed)
+    tar_extras = _find_extra_names(atr_est)
+    rsk_extras = _find_extra_names(riesgo)
+
+    all_ambiguities = sorted(set(att_ambiguous + abs_ambiguous + ann_ambiguous + tar_ambiguous + rsk_ambiguous))
+    if all_ambiguities:
+        warnings.append(
+            f"Coincidencias ambiguas sin fusionar automáticamente ({len(all_ambiguities)}): {', '.join(all_ambiguities[:6])}"
+            + ("..." if len(all_ambiguities) > 6 else "")
+        )
+    if att_unmatched:
+        warnings.append(
+            f"{len(att_unmatched)} estudiante(s) de nómina no encontrados en asistencia: {', '.join(att_unmatched[:5])}"
+            + ("..." if len(att_unmatched) > 5 else "")
+        )
+    if att_extras:
+        warnings.append(
+            f"{len(att_extras)} registro(s) en asistencia no figuran en nómina activa de calificaciones."
+        )
+
+    reconciliation = {
+        "base_source": base_source,
+        "base_students_count": len(base_students),
+        "withdrawn_count": len(calif["withdrawn"]) if calif else 0,
+        "course_verified": course_verified,
+        "period_verified": period_verified,
+        "ambiguities": all_ambiguities,
+        "sources": [
+            {
+                "key": "calificaciones",
+                "label": "Calificaciones",
+                "present": bool(calif),
+                "status": "ok" if (calif and course_verified and period_verified) else ("mismatch" if calif else "missing"),
+                "rows_read": len(calif["students"]) + len(calif["withdrawn"]) if calif else 0,
+                "unique_students": len(calif["students"]) if calif else 0,
+                "matched": len(calif["students"]) if calif else 0,
+                "unmatched_base": [],
+                "extra_in_source": [],
+                "duplicates": list(calif.get("duplicates") or []) if calif else [],
+                "ambiguities": [],
+                "withdrawn": len(calif["withdrawn"]) if calif else 0,
+            },
+            _source_coverage_entry(
+                "asistencia_estudiantes",
+                "Asistencia estudiantes",
+                att_parsed,
+                matched=att_matched,
+                unmatched_base=att_unmatched,
+                ambiguities=att_ambiguous,
+                extra_in_source=att_extras,
+            ),
+            _source_coverage_entry(
+                "detalle_inasistencias",
+                "Detalle inasistencias / Licencias",
+                inas_detail,
+                matched=abs_matched,
+                ambiguities=abs_ambiguous,
+            ),
+            _source_coverage_entry(
+                "registros_cursos",
+                "Registros y anotaciones",
+                reg,
+                matched=ann_matched,
+                ambiguities=ann_ambiguous,
+            ),
+            _source_coverage_entry(
+                "atrasos_estudiantes",
+                "Atrasos por estudiante",
+                atr_est,
+                matched=tar_matched,
+                ambiguities=tar_ambiguous,
+                extra_in_source=tar_extras,
+            ),
+            _source_coverage_entry(
+                "riesgo_repitencia",
+                "Riesgo de repitencia",
+                riesgo,
+                matched=rsk_matched,
+                ambiguities=rsk_ambiguous,
+                extra_in_source=rsk_extras,
+            ),
+        ],
+    }
+
+    course_totals = (
+        reg["course_totals"]
+        if reg
+        else {"total": None, "positive": None, "negative": None, "observations": None, "interviews": None}
+    )
     report = {
         "course": resolved_course[:135],
         "period": resolved_period[:135],
@@ -1016,13 +1495,17 @@ def build_jefatura_bundle(
         "students": students_ppt,
     }
 
-    tardies_summary = {
-        "total_tardies": atr_curso["total_tardies"] if atr_curso else sum(x["tardies"] for x in students_detail),
-        "students_tardy": atr_curso["students_tardy"] if atr_curso else "",
-        "justified": atr_curso["justified"] if atr_curso else "",
-        "accumulated_time": atr_curso["accumulated_time"] if atr_curso else "",
-        "daily_avg_label": atr_est["summary"].get("daily_avg_label", ""),
-    }
+    tardies_summary: dict[str, Any] | None = None
+    if atr_curso or atr_est:
+        est_sum = sum(int(x["tardies"]) for x in students_detail if x["tardies"] is not None)
+        tardies_summary = {
+            "total_tardies": atr_curso["total_tardies"] if atr_curso else est_sum,
+            "students_tardy": atr_curso["students_tardy"] if atr_curso else "",
+            "justified": atr_curso["justified"] if atr_curso else "",
+            "accumulated_time": atr_curso["accumulated_time"] if atr_curso else "",
+            "daily_avg_label": atr_est["summary"].get("daily_avg_label", "") if atr_est else "",
+            "is_estimated": atr_curso is None,
+        }
 
     attendance_summary: dict[str, Any] | None = None
     if inas_detail and sum_dt > 0:
@@ -1053,6 +1536,7 @@ def build_jefatura_bundle(
         "start_date": start_date,
         "cutoff": resolved_cutoff,
         "is_annual": bool(calif and calif.get("is_annual")),
+        "calif_cutoff_header": (calif.get("cutoff") or "") if calif else "",
         "withdrawn_count": len(calif["withdrawn"]) if calif else 0,
         "withdrawn_names": calif["withdrawn"] if calif else [],
         "subjects": calif["subjects"] if calif else [],
@@ -1060,8 +1544,10 @@ def build_jefatura_bundle(
         "annotations_records": reg["records"] if reg else [],
         "tardies_summary": tardies_summary,
         "attendance_summary": attendance_summary,
-        "risk_students": riesgo["items"],
+        "risk_students": riesgo["items"] if riesgo else [],
+        "risk_source_present": bool(riesgo),
         "students_detail": students_detail,
+        "reconciliation": reconciliation,
         "warnings": warnings,
     }
     return {"report": report, "details": details, "warnings": warnings}
@@ -1145,8 +1631,10 @@ def sync_from_folder(
                 "files_scanned": len(files),
                 "grades_file": os.path.basename(detected["calificaciones"]) if detected["calificaciones"] else None,
                 "attendance_file": os.path.basename(detected["asistencia_estudiantes"] or detected["asistencia_cursos"]) if (detected["asistencia_estudiantes"] or detected["asistencia_cursos"]) else None,
-                "annotations_file": os.path.basename(detected["registros_cursos"]) if detected["registros_cursos"] else None,
                 "absences_file": os.path.basename(detected["detalle_inasistencias"]) if detected["detalle_inasistencias"] else None,
+                "annotations_file": os.path.basename(detected["registros_cursos"]) if detected["registros_cursos"] else None,
+                "tardies_file": os.path.basename(detected["atrasos_estudiantes"] or detected["atrasos_cursos"]) if (detected["atrasos_estudiantes"] or detected["atrasos_cursos"]) else None,
+                "risk_file": os.path.basename(detected["riesgo_repitencia"]) if detected["riesgo_repitencia"] else None,
             },
             "warnings": bundle["warnings"],
         }
@@ -1252,7 +1740,7 @@ def sync_from_folder(
         warnings.append("No había fila oficial de asistencia del curso; quedó en null para ingreso/verificación manual.")
 
     resolved_course = course.strip() or meta_found.get("course") or "Curso por confirmar"
-    resolved_period = period.strip() or meta_found.get("period") or "Segundo semestre 2026"
+    resolved_period = period.strip() or meta_found.get("period") or f"Segundo semestre {datetime.now().year}"
     resolved_cutoff = cutoff.strip() or meta_found.get("cutoff") or datetime.now().strftime("%d-%m-%Y")
 
     students_list = sorted(students_map.values(), key=lambda s: norm_name(s["name"]))

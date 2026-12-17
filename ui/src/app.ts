@@ -40,32 +40,38 @@ interface StatsData {
 
 interface StudentDetail {
   n_lista: number | null;
+  student_key?: string;
   name: string;
   grade: number | null;
   grade_s1?: number | null;
   grade_s2?: number | null;
   attendance: number | null;
   attendance_status: string;
+  att_status_kind?: string;
   working_days?: number | null;
   attended_days?: number | null;
-  absences?: number;
-  medical_leaves?: number;
-  medical_appts?: number;
-  justified_days?: number;
-  unjustified_days?: number;
+  absences?: number | null;
+  absences_status?: string;
+  medical_leaves?: number | null;
+  medical_appts?: number | null;
+  justified_days?: number | null;
+  unjustified_days?: number | null;
   attendance_with_medical?: number | null;
   attendance_with_justified?: number | null;
   subjects: Record<string, number | string | null>;
-  positive: number;
-  negative: number;
-  observations: number;
-  interviews: number;
-  annotations_total: number;
-  tardies: number;
-  tardies_justified: number;
+  positive: number | null;
+  negative: number | null;
+  observations: number | null;
+  interviews: number | null;
+  annotations_total: number | null;
+  annotations_status?: string;
+  tardies: number | null;
+  tardies_justified: number | null;
   tardies_time: string;
+  tardies_status?: string;
   risk_alert: string;
   risk_insufficient: string;
+  risk_status?: string;
 }
 
 interface AnnotationRecord {
@@ -117,10 +123,38 @@ interface RiskStudent {
   alert: string;
 }
 
+interface ReconciliationSource {
+  key: string;
+  label: string;
+  present: boolean;
+  status: string;
+  rows_read: number;
+  unique_students: number;
+  matched: number;
+  unmatched_base: string[];
+  extra_in_source: string[];
+  duplicates: string[];
+  ambiguities: string[];
+  withdrawn: number;
+}
+
+interface ReconciliationInfo {
+  base_source: string;
+  base_students_count: number;
+  withdrawn_count: number;
+  course_verified: boolean;
+  period_verified: boolean;
+  ambiguities: string[];
+  sources: ReconciliationSource[];
+}
+
 interface DetailsPayload {
   start_date?: string;
   cutoff?: string;
   is_annual?: boolean;
+  calif_cutoff_header?: string;
+  details_stale?: boolean;
+  stale_reason?: string;
   withdrawn_count?: number;
   withdrawn_names?: string[];
   subjects?: string[];
@@ -138,10 +172,13 @@ interface DetailsPayload {
     justified: string;
     accumulated_time: string;
     daily_avg_label: string;
-  };
+    is_estimated?: boolean;
+  } | null;
   attendance_summary?: AttendanceSummary | null;
   risk_students?: RiskStudent[];
+  risk_source_present?: boolean;
   students_detail?: StudentDetail[];
+  reconciliation?: ReconciliationInfo;
   warnings?: string[];
 }
 
@@ -149,6 +186,29 @@ interface CourseCatalogItem {
   name: string;
   short: string;
   grupo_id: number;
+}
+
+interface SchoolConfig {
+  school_name: string;
+  institution_id?: number | null;
+  school_year: number;
+  default_course: string;
+  s1_start: string;
+  s1_end: string;
+  s2_start: string;
+  inactivity_minutes: number;
+}
+
+interface ExportReadiness {
+  can_export_clean: boolean;
+  has_blocking: boolean;
+  has_critical: boolean;
+  blocking: string[];
+  critical: string[];
+  warnings: string[];
+  draft_diffs: string[];
+  is_partial: boolean;
+  details_stale: boolean;
 }
 
 interface SyncMeta {
@@ -162,6 +222,9 @@ interface SyncMeta {
     tardies_file?: string | null;
     risk_file?: string | null;
   };
+  source_statuses?: Record<string, { status: string; detail: string }>;
+  failed_sources?: string[];
+  is_partial?: boolean;
   warnings?: string[];
   elapsed_s?: number;
 }
@@ -202,14 +265,24 @@ interface DashboardPayload {
   is_demo: boolean;
   updated_at: string;
   source_label: string;
+  official_source_label?: string;
+  official_updated_at?: string;
+  has_manual_edits?: boolean;
+  draft_diffs?: string[];
+  details_stale?: boolean;
   sync_meta?: SyncMeta | null;
+  export_readiness?: ExportReadiness | null;
   report: ReportData | null;
   stats: StatsData | null;
   details?: DetailsPayload | null;
   out_dir: string;
   sync_folder?: string;
+  school_config?: SchoolConfig;
   courses_catalog?: CourseCatalogItem[];
   existing_files: GeneratedFile[];
+  has_backup?: boolean;
+  backup_info?: { backed_up_at?: string; course?: string; period?: string; cutoff?: string } | null;
+  downloads_count?: number;
   target_dir?: string;
   sync_status?: string;
   sync_message?: string;
@@ -238,17 +311,36 @@ const todayFormatted = (): string => {
   return `${dd}-${mm}-${d.getFullYear()}`;
 };
 
+const activeSchoolYear = (): string => {
+  const cfgYr = state.dash?.school_config?.school_year;
+  return String(cfgYr || new Date().getFullYear());
+};
+
 const defaultDatesForPeriod = (period: string, currentCutoff: string): { start: string; cutoff: string } => {
   const m = currentCutoff.match(/(\d{4})/);
-  const yr = m ? m[1] : String(new Date().getFullYear());
+  const yr = m ? m[1] : activeSchoolYear();
+  const cfg = state.dash?.school_config;
+  const s1Start = cfg?.s1_start && cfg.s1_start.includes(yr) ? cfg.s1_start : `04-03-${yr}`;
+  const s1End = cfg?.s1_end && cfg.s1_end.includes(yr) ? cfg.s1_end : `03-07-${yr}`;
+  const s2Start = cfg?.s2_start && cfg.s2_start.includes(yr) ? cfg.s2_start : `27-07-${yr}`;
   const pLow = period.toLowerCase();
   if (pLow.includes("primer")) {
-    return { start: `04-03-${yr}`, cutoff: `03-07-${yr}` };
+    return { start: s1Start, cutoff: s1End };
   }
   if (pLow.includes("año") || pLow.includes("anual") || pLow.includes("todos")) {
-    return { start: `04-03-${yr}`, cutoff: todayFormatted() };
+    return { start: s1Start, cutoff: todayFormatted() };
   }
-  return { start: `27-07-${yr}`, cutoff: todayFormatted() };
+  return { start: s2Start, cutoff: todayFormatted() };
+};
+
+const parseDmyTimestamp = (val: string): number | null => {
+  const m = val.trim().match(/^(\d{2})[-/](\d{2})[-/](\d{4})$/);
+  if (!m) return null;
+  const dt = new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]));
+  if (dt.getFullYear() !== Number(m[3]) || dt.getMonth() !== Number(m[2]) - 1 || dt.getDate() !== Number(m[1])) {
+    return null;
+  }
+  return dt.getTime();
 };
 
 const state: {
@@ -257,12 +349,24 @@ const state: {
   dirty: boolean;
   tab: TabKey;
   openPopover: "sync" | "load" | "files" | "update" | null;
+  activeModal: "pre_export" | "config" | "clear" | null;
+  allowCriticalExport: boolean;
+  projectorMode: boolean;
+  locked: boolean;
+  showReconcil: boolean;
   outDirDraft: string;
   syncFolderDraft: string;
   syncCourse: string;
   syncPeriod: string;
   syncStartDate: string;
   syncCutoff: string;
+  cfgSchoolName: string;
+  cfgYear: string;
+  cfgDefaultCourse: string;
+  cfgS1Start: string;
+  cfgS1End: string;
+  cfgS2Start: string;
+  cfgInactivityMin: string;
   search: string;
   detailSearch: string;
   detailFilter: "all" | "risk" | "neg" | "tardy";
@@ -285,12 +389,24 @@ const state: {
   dirty: false,
   tab: "resumen",
   openPopover: null,
+  activeModal: null,
+  allowCriticalExport: false,
+  projectorMode: false,
+  locked: false,
+  showReconcil: false,
   outDirDraft: "",
   syncFolderDraft: "",
-  syncCourse: "6° Básico A",
-  syncPeriod: "Segundo semestre 2026",
-  syncStartDate: "27-07-2026",
+  syncCourse: "",
+  syncPeriod: `Segundo semestre ${new Date().getFullYear()}`,
+  syncStartDate: `27-07-${new Date().getFullYear()}`,
   syncCutoff: todayFormatted(),
+  cfgSchoolName: "Colegio Santa María",
+  cfgYear: String(new Date().getFullYear()),
+  cfgDefaultCourse: "",
+  cfgS1Start: `04-03-${new Date().getFullYear()}`,
+  cfgS1End: `03-07-${new Date().getFullYear()}`,
+  cfgS2Start: `27-07-${new Date().getFullYear()}`,
+  cfgInactivityMin: "0",
   search: "",
   detailSearch: "",
   detailFilter: "all",
@@ -404,6 +520,28 @@ function syncDash(payload: DashboardPayload | null): void {
   if (!state.syncFolderDraft && payload.sync_folder) {
     state.syncFolderDraft = payload.sync_folder;
   }
+  const cfg = payload.school_config;
+  if (cfg) {
+    state.cfgSchoolName = cfg.school_name || state.cfgSchoolName;
+    state.cfgYear = String(cfg.school_year || activeSchoolYear());
+    state.cfgDefaultCourse = cfg.default_course || "";
+    state.cfgS1Start = cfg.s1_start || state.cfgS1Start;
+    state.cfgS1End = cfg.s1_end || state.cfgS1End;
+    state.cfgS2Start = cfg.s2_start || state.cfgS2Start;
+    state.cfgInactivityMin = String(cfg.inactivity_minutes ?? 0);
+    if (!state.syncCourse && cfg.default_course) {
+      state.syncCourse = cfg.default_course;
+    }
+    if (!payload.has_data) {
+      const yr = String(cfg.school_year || new Date().getFullYear());
+      if (!state.syncPeriod || state.syncPeriod.endsWith(String(new Date().getFullYear()))) {
+        state.syncPeriod = `Segundo semestre ${yr}`;
+      }
+      const d = defaultDatesForPeriod(state.syncPeriod, state.syncCutoff);
+      state.syncStartDate = d.start;
+      state.syncCutoff = d.cutoff;
+    }
+  }
   if (payload.report && !payload.is_demo) {
     state.syncCourse = payload.report.course;
     state.syncPeriod = payload.report.period;
@@ -413,6 +551,24 @@ function syncDash(payload: DashboardPayload | null): void {
     } else {
       state.syncStartDate = defaultDatesForPeriod(payload.report.period, payload.report.cutoff).start;
     }
+  }
+  resetInactivityTimer();
+}
+
+let inactivityTimerId: number | null = null;
+function resetInactivityTimer(): void {
+  if (inactivityTimerId !== null) {
+    window.clearTimeout(inactivityTimerId);
+    inactivityTimerId = null;
+  }
+  const mins = Number(state.dash?.school_config?.inactivity_minutes ?? 0);
+  if (mins > 0 && !state.locked) {
+    inactivityTimerId = window.setTimeout(() => {
+      state.locked = true;
+      state.openPopover = null;
+      state.activeModal = null;
+      render();
+    }, mins * 60_000);
   }
 }
 
@@ -474,13 +630,37 @@ async function handleRollbackUpdate(): Promise<void> {
   }
 }
 
-async function handleFastSyncCdp(): Promise<void> {
-  const res = await callServer<DashboardPayload>("sync_jefatura_fast_cdp", {
-    course: state.syncCourse.trim(),
+async function handleFastSyncCdp(onlySources?: string[]): Promise<void> {
+  const course = state.syncCourse.trim();
+  if (!course) {
+    state.openPopover = state.dash?.has_data ? "sync" : null;
+    setToast("Selecciona explícitamente el curso de jefatura antes de sincronizar.", "error");
+    render();
+    return;
+  }
+  const tsStart = parseDmyTimestamp(state.syncStartDate);
+  const tsCut = parseDmyTimestamp(state.syncCutoff);
+  if ((state.syncStartDate.trim() && tsStart === null) || (state.syncCutoff.trim() && tsCut === null)) {
+    setToast("Usa formato DD-MM-AAAA en las fechas de inicio y corte.", "error");
+    render();
+    return;
+  }
+  if (tsStart !== null && tsCut !== null && tsStart > tsCut) {
+    setToast("La fecha de inicio no puede ser posterior a la fecha de corte.", "error");
+    render();
+    return;
+  }
+
+  const args: Record<string, unknown> = {
+    course,
     period: state.syncPeriod.trim(),
     start_date: state.syncStartDate.trim(),
     cutoff: state.syncCutoff.trim(),
-  });
+  };
+  if (onlySources && onlySources.length) {
+    args.only_sources = onlySources;
+  }
+  const res = await callServer<DashboardPayload>("sync_jefatura_fast_cdp", args);
   if (!res) {
     render();
     return;
@@ -568,15 +748,66 @@ async function handleLoadDemo(): Promise<void> {
   render();
 }
 
-async function handleClearData(): Promise<void> {
+async function handleClearData(scope = "session"): Promise<void> {
   state.openPopover = null;
-  const res = await callServer<DashboardPayload>("clear_jefatura_data");
+  state.activeModal = null;
+  const res = await callServer<DashboardPayload>("clear_jefatura_data", { scope });
   if (res) {
     state.dirty = false;
-    state.draft = null;
+    state.draft = cloneReport(res.report);
     state.selectedStudentName = "";
     syncDash(res);
-    setToast("Datos temporales de sesión eliminados.", "info");
+    setToast(
+      scope === "downloads"
+        ? "Descargas temporales eliminadas (sesión actual conservada)."
+        : scope === "draft_only"
+        ? "Ajustes manuales descartados; se restauró el corte oficial."
+        : "Datos temporales de sesión eliminados.",
+      "info"
+    );
+  }
+  render();
+}
+
+async function handleRestoreOfficial(): Promise<void> {
+  const res = await callServer<DashboardPayload>("restore_official_report");
+  if (res) {
+    state.dirty = false;
+    syncDash(res);
+    setToast("Corte oficial original restaurado.", "ok");
+  }
+  render();
+}
+
+async function handleRestoreBackup(): Promise<void> {
+  const res = await callServer<DashboardPayload>("restore_last_valid_snapshot");
+  if (res) {
+    state.dirty = false;
+    syncDash(res);
+    setToast("Último corte respaldado restaurado.", "ok");
+  }
+  render();
+}
+
+async function handleSaveSchoolConfig(): Promise<void> {
+  const res = await callServer<DashboardPayload>("save_school_config", {
+    school_name: state.cfgSchoolName.trim(),
+    school_year: Number(state.cfgYear) || new Date().getFullYear(),
+    default_course: state.cfgDefaultCourse.trim(),
+    s1_start: state.cfgS1Start.trim(),
+    s1_end: state.cfgS1End.trim(),
+    s2_start: state.cfgS2Start.trim(),
+    inactivity_minutes: Number(state.cfgInactivityMin) || 0,
+  });
+  if (res) {
+    state.activeModal = null;
+    syncDash(res);
+    if (state.cfgDefaultCourse.trim()) {
+      state.syncCourse = state.cfgDefaultCourse.trim();
+    }
+    const d = defaultDatesForPeriod(state.syncPeriod, state.syncCutoff);
+    state.syncStartDate = d.start;
+    setToast("Configuración institucional y calendario guardados.", "ok");
   }
   render();
 }
@@ -590,12 +821,28 @@ async function handleSaveDraft(): Promise<void> {
   if (res) {
     state.dirty = false;
     syncDash(res);
-    setToast("Cambios guardados en sesión local.", "ok");
+    setToast("Cambios guardados conservando el corte oficial y advertencias.", "ok");
   }
   render();
 }
 
-async function handleGeneratePpts(): Promise<void> {
+async function openPreExportReview(): Promise<void> {
+  if (state.dirty && state.draft) {
+    const saved = await callServer<DashboardPayload>("save_jefatura_draft", {
+      report: state.draft,
+      out_dir: state.outDirDraft || "",
+    });
+    if (!saved) return;
+    state.dirty = false;
+    syncDash(saved);
+  }
+  state.openPopover = null;
+  state.allowCriticalExport = false;
+  state.activeModal = "pre_export";
+  render();
+}
+
+async function handleGeneratePpts(allowCritical = false): Promise<void> {
   if (state.dirty && state.draft) {
     const saved = await callServer<DashboardPayload>("save_jefatura_draft", {
       report: state.draft,
@@ -608,11 +855,13 @@ async function handleGeneratePpts(): Promise<void> {
   const res = await callServer<DashboardPayload>("generate_jefatura_ppts", {
     out_dir: state.outDirDraft || "",
     create_subfolder: true,
+    allow_critical: allowCritical,
   });
   if (res) {
     syncDash(res);
     state.tab = "salidas";
     state.openPopover = null;
+    state.activeModal = null;
     setToast(`PowerPoint generados en ${res.target_dir || res.out_dir}`, "ok");
   }
   render();
@@ -689,18 +938,22 @@ function renderGaugeSvg(grade: number | null): string {
 
 function renderCourseSelectOptions(): string {
   const catalog = state.dash?.courses_catalog || [];
-  const hasCurrent = catalog.some((c) => c.name === state.syncCourse);
-  const opts = catalog.map(
-    (c) => `<option value="${esc(c.name)}" ${c.name === state.syncCourse ? "selected" : ""}>${esc(c.name)}</option>`
-  );
-  if (!hasCurrent && state.syncCourse) {
-    opts.unshift(`<option value="${esc(state.syncCourse)}" selected>${esc(state.syncCourse)}</option>`);
+  const hasCurrent = state.syncCourse ? catalog.some((c) => c.name === state.syncCourse) : false;
+  const opts: string[] = [
+    `<option value="" ${!state.syncCourse ? "selected" : ""}>-- Selecciona un curso --</option>`,
+    ...catalog.map(
+      (c) => `<option value="${esc(c.name)}" ${c.name === state.syncCourse ? "selected" : ""}>${esc(c.name)}</option>`
+    ),
+  ];
+  if (state.syncCourse && !hasCurrent) {
+    opts.splice(1, 0, `<option value="${esc(state.syncCourse)}" selected>${esc(state.syncCourse)}</option>`);
   }
   return opts.join("");
 }
 
 function renderPeriodOptions(selected: string): string {
-  const options = ["Primer semestre 2026", "Segundo semestre 2026", "Año completo 2026"];
+  const yr = activeSchoolYear();
+  const options = [`Primer semestre ${yr}`, `Segundo semestre ${yr}`, `Año completo ${yr}`];
   if (selected && !options.includes(selected)) {
     options.unshift(selected);
   }
@@ -833,16 +1086,98 @@ function renderSummaryStrip(rep: ReportData, st: StatsData, details: DetailsPayl
 }
 
 function renderSyncMetaBanner(): string {
-  const meta = state.dash?.sync_meta;
-  if (!meta) return "";
-  const src = meta.sources_detected;
-  const warns = meta.warnings || [];
-  if (!src && !warns.length) return "";
+  const dash = state.dash;
+  const meta = dash?.sync_meta;
+  const reconcil = dash?.details?.reconciliation;
+  const src = meta?.sources_detected;
+  const warns = meta?.warnings || [];
+  const failed = meta?.failed_sources || [];
+  const hasEdits = Boolean(dash?.has_manual_edits);
+  const diffs = dash?.draft_diffs || [];
+  const isStale = Boolean(dash?.details_stale);
+  const hasBackup = Boolean(dash?.has_backup);
+
+  if (!src && !warns.length && !hasEdits && !isStale && !reconcil) return "";
+
   return `
-    <section class="fp-warn-banner">
-      <div><strong>Fuente Lirmi:</strong> ${src ? `${src.files_scanned} archivo(s) · Notas: ${esc(src.grades_file || "—")} · Asist: ${esc(src.attendance_file || "—")} · Inasist: ${esc(src.absences_file || "—")} · Anot: ${esc(src.annotations_file || "—")} · Atrasos: ${esc(src.tardies_file || "—")} · Riesgo: ${esc(src.risk_file || "—")}` : ""}</div>
-      ${warns.length ? `<ul>${warns.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}
-    </section>
+    <div class="fp-stack">
+      ${
+        hasEdits || isStale
+          ? `<section class="fp-diff-box">
+              <div class="fp-chart-head">
+                <div>
+                  <strong>${hasEdits ? "Borrador editado respecto al corte oficial" : "Corte conciliado"}</strong>
+                  ${isStale ? ` · <span class="fp-pct-low">Nómina modificada: detalles individuales pueden no coincidir</span>` : ""}
+                </div>
+                <div class="fp-controls">
+                  ${hasEdits ? `<button type="button" id="btnRestoreOfficial" class="fp-btn fp-btn-ghost">Restaurar original</button>` : ""}
+                </div>
+              </div>
+              ${diffs.length ? `<div class="fp-sub" style="margin-top:4px">${diffs.map((d) => esc(d)).join(" · ")}</div>` : ""}
+            </section>`
+          : ""
+      }
+      ${
+        src || warns.length || failed.length || hasBackup
+          ? `<section class="${meta?.is_partial || failed.length ? "fp-warn-critical" : "fp-warn-banner"}">
+              <div class="fp-chart-head">
+                <div>
+                  <strong>Fuente Lirmi:</strong>
+                  ${src ? `${src.files_scanned} archivo(s) · Notas: ${esc(src.grades_file || "Sin fuente")} · Asist: ${esc(src.attendance_file || "Sin fuente")} · Inasist: ${esc(src.absences_file || "Sin fuente")} · Anot: ${esc(src.annotations_file || "Sin fuente")} · Atrasos: ${esc(src.tardies_file || "Sin fuente")} · Riesgo: ${esc(src.risk_file || "Sin fuente")}` : ""}
+                </div>
+                <div class="fp-controls">
+                  ${failed.length ? `<button type="button" id="btnRetryFailedSources" class="fp-btn fp-btn-ghost">Reintentar pendientes (${failed.length})</button>` : ""}
+                  ${reconcil ? `<button type="button" id="btnToggleReconcil" class="fp-btn fp-btn-ghost">${state.showReconcil ? "Ocultar cobertura" : "Ver cobertura"}</button>` : ""}
+                  ${hasBackup ? `<button type="button" id="btnRestoreBackup" class="fp-btn fp-btn-ghost">Volver al corte anterior</button>` : ""}
+                </div>
+              </div>
+              ${warns.length ? `<ul>${warns.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}
+              ${
+                state.showReconcil && reconcil
+                  ? `<div class="fp-table-wrap" style="margin-top:8px;max-height:240px">
+                      <table class="fp-table">
+                        <thead>
+                          <tr>
+                            <th>Fuente</th>
+                            <th>Estado</th>
+                            <th class="fp-right">Filas</th>
+                            <th class="fp-right">Únicos</th>
+                            <th class="fp-right">Cruce</th>
+                            <th class="fp-right">Sin cruce</th>
+                            <th class="fp-right">Dupl./Ambig.</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          ${reconcil.sources
+                            .map((s) => {
+                              const stBadge =
+                                s.status === "ok"
+                                  ? `<span class="fp-badge fp-badge-pos">Verificada</span>`
+                                  : s.status === "missing"
+                                  ? `<span class="fp-badge fp-badge-miss">Sin fuente</span>`
+                                  : `<span class="fp-badge fp-badge-amb">${esc(s.status)}</span>`;
+                              const dupsCount = s.duplicates.length + s.ambiguities.length;
+                              return `
+                                <tr>
+                                  <td><strong>${esc(s.label)}</strong></td>
+                                  <td>${stBadge}</td>
+                                  <td class="fp-right fp-num">${s.rows_read}</td>
+                                  <td class="fp-right fp-num">${s.unique_students}</td>
+                                  <td class="fp-right fp-num">${s.matched}</td>
+                                  <td class="fp-right fp-num">${s.unmatched_base.length + s.extra_in_source.length}</td>
+                                  <td class="fp-right fp-num">${dupsCount}</td>
+                                </tr>`;
+                            })
+                            .join("")}
+                        </tbody>
+                      </table>
+                    </div>`
+                  : ""
+              }
+            </section>`
+          : ""
+      }
+    </div>
   `;
 }
 
@@ -1049,7 +1384,10 @@ function renderAsistenciaTab(rep: ReportData, details: DetailsPayload | null | u
         </div>
       </section>
 
-      <section class="fp-panel fp-stack">
+      ${
+        state.projectorMode
+          ? `<section class="fp-panel fp-sub">Modo Proyector activo: las tablas y registros individuales permanecen ocultos en pantalla.</section>`
+          : `<section class="fp-panel fp-stack">
         <div class="fp-chart-head">
           <div>
             <h2 class="fp-panel-title" style="margin:0">Simulación por Estudiante: Real vs Licencias Médicas vs Todos los Justificados (${filtered.length}/${students.length})</h2>
@@ -1110,10 +1448,10 @@ function renderAsistenciaTab(rep: ReportData, details: DetailsPayload | null | u
                             <td><strong>${esc(s.name)}</strong></td>
                             <td class="fp-right fp-num fp-muted">${s.working_days ?? "—"}</td>
                             <td class="fp-right fp-num">${s.attended_days ?? "—"}</td>
-                            <td class="fp-right fp-num">${s.absences ?? 0}</td>
-                            <td class="fp-right fp-num">${(s.medical_leaves ?? 0) > 0 ? `<span class="fp-badge fp-badge-pos">${s.medical_leaves}</span>` : `<span class="fp-muted">0</span>`}</td>
-                            <td class="fp-right fp-num">${(s.justified_days ?? 0) > 0 ? `<span class="fp-badge fp-badge-obs">${s.justified_days}</span>` : `<span class="fp-muted">0</span>`}</td>
-                            <td class="fp-right fp-num ${offLow ? "fp-pct-low" : ""}">${off === null ? "—" : esc(fmtNum(off, 0)) + "%"}</td>
+                            <td class="fp-right fp-num">${s.absences === null || s.absences === undefined ? `<span class="fp-muted">—</span>` : s.absences}</td>
+                            <td class="fp-right fp-num">${s.medical_leaves === null || s.medical_leaves === undefined ? `<span class="fp-muted">—</span>` : s.medical_leaves > 0 ? `<span class="fp-badge fp-badge-pos">${s.medical_leaves}</span>` : `<span class="fp-muted">0</span>`}</td>
+                            <td class="fp-right fp-num">${s.justified_days === null || s.justified_days === undefined ? `<span class="fp-muted">—</span>` : s.justified_days > 0 ? `<span class="fp-badge fp-badge-obs">${s.justified_days}</span>` : `<span class="fp-muted">0</span>`}</td>
+                            <td class="fp-right fp-num ${offLow ? "fp-pct-low" : ""}">${s.att_status_kind === "ambiguous" ? `<span class="fp-badge fp-badge-amb">Ambiguo</span>` : off === null ? `<span class="fp-muted">${s.att_status_kind === "empty_cell" ? "Vacío" : "Sin dato"}</span>` : esc(fmtNum(off, 0)) + "%"}</td>
                             <td class="fp-right fp-num ${medUp ? "fp-pct-up" : ""}">${med === null ? "—" : esc(fmtNum(med, 1)) + "%"}</td>
                             <td class="fp-right fp-num ${jusUp ? "fp-pct-up" : ""}">${jus === null ? "—" : esc(fmtNum(jus, 1)) + "%"}</td>
                           </tr>`;
@@ -1151,7 +1489,8 @@ function renderAsistenciaTab(rep: ReportData, details: DetailsPayload | null | u
           }
           ${absRecs.length > 150 ? `<div class="fp-sub">Mostrando los 150 registros más recientes de ${absRecs.length}. Usa el buscador para filtrar un estudiante específico.</div>` : ""}
         </div>
-      </section>
+      </section>`
+      }
     </div>
   `;
 }
@@ -1167,14 +1506,16 @@ function renderEstudiantes(rep: ReportData, details: DetailsPayload | null | und
           attendance: s.attendance,
           attendance_status: "",
           subjects: {},
-          positive: 0,
-          negative: 0,
-          observations: 0,
-          interviews: 0,
-          annotations_total: 0,
-          tardies: 0,
-          tardies_justified: 0,
+          positive: null,
+          negative: null,
+          observations: null,
+          interviews: null,
+          annotations_total: null,
+          annotations_status: "source_missing",
+          tardies: null,
+          tardies_justified: null,
           tardies_time: "",
+          tardies_status: "source_missing",
           risk_alert: "",
           risk_insufficient: "",
         }));
@@ -1183,8 +1524,8 @@ function renderEstudiantes(rep: ReportData, details: DetailsPayload | null | und
   const filtered = list.filter((s) => {
     if (q && !s.name.toLowerCase().includes(q)) return false;
     if (state.detailFilter === "risk" && !s.risk_alert) return false;
-    if (state.detailFilter === "neg" && s.negative <= 0) return false;
-    if (state.detailFilter === "tardy" && s.tardies <= 0) return false;
+    if (state.detailFilter === "neg" && (s.negative ?? 0) <= 0) return false;
+    if (state.detailFilter === "tardy" && (s.tardies ?? 0) <= 0) return false;
     return true;
   });
 
@@ -1247,13 +1588,29 @@ function renderEstudiantes(rep: ReportData, details: DetailsPayload | null | und
                             <td class="fp-center fp-muted">${s.n_lista ?? "—"}</td>
                             <td><strong>${esc(s.name)}</strong></td>
                             <td class="fp-right fp-num"><strong>${esc(fmtNum(s.grade, 1))}</strong></td>
-                            <td class="fp-right fp-num">${s.attendance === null ? "—" : esc(fmtNum(s.attendance, 0)) + "%"}</td>
-                            <td class="fp-center">
-                              <span class="fp-badge fp-badge-pos">+${s.positive}</span>
-                              <span class="fp-badge fp-badge-neg">-${s.negative}</span>
-                              ${s.observations ? `<span class="fp-badge fp-badge-obs">${s.observations}o</span>` : ""}
-                            </td>
-                            <td class="fp-right fp-num">${s.tardies > 0 ? `<strong>${s.tardies}</strong> <span class="fp-muted">(${esc(s.tardies_time)})</span>` : `<span class="fp-muted">0</span>`}</td>
+                            <td class="fp-right fp-num">${
+                              s.att_status_kind === "ambiguous"
+                                ? `<span class="fp-badge fp-badge-amb">Ambiguo</span>`
+                                : s.attendance === null
+                                ? `<span class="fp-muted">${s.att_status_kind === "source_missing" ? "Sin fuente" : s.att_status_kind === "unmatched" ? "No hallado" : s.att_status_kind === "empty_cell" ? "Vacío" : "—"}</span>`
+                                : esc(fmtNum(s.attendance, 0)) + "%"
+                            }</td>
+                            <td class="fp-center">${
+                              s.annotations_status === "ambiguous"
+                                ? `<span class="fp-badge fp-badge-amb">Ambiguo</span>`
+                                : s.positive === null || s.negative === null
+                                ? `<span class="fp-badge fp-badge-miss">Sin fuente</span>`
+                                : `<span class="fp-badge fp-badge-pos">+${s.positive}</span> <span class="fp-badge fp-badge-neg">-${s.negative}</span>${s.observations ? ` <span class="fp-badge fp-badge-obs">${s.observations}o</span>` : ""}`
+                            }</td>
+                            <td class="fp-right fp-num">${
+                              s.tardies_status === "ambiguous"
+                                ? `<span class="fp-badge fp-badge-amb">Ambiguo</span>`
+                                : s.tardies === null
+                                ? `<span class="fp-muted">Sin fuente</span>`
+                                : s.tardies > 0
+                                ? `<strong>${s.tardies}</strong> <span class="fp-muted">(${esc(s.tardies_time)})</span>`
+                                : `<span class="fp-muted">0</span>`
+                            }</td>
                             <td>${s.risk_alert ? `<span class="fp-badge fp-badge-risk">${esc(s.risk_alert)}</span>` : `<span class="fp-muted">—</span>`}</td>
                           </tr>`;
                       })
@@ -1276,7 +1633,7 @@ function renderEstudiantes(rep: ReportData, details: DetailsPayload | null | und
                     ${selected.grade_s1 || selected.grade_s2 ? ` (1°S: ${esc(fmtNum(selected.grade_s1, 1))} · 2°S: ${esc(fmtNum(selected.grade_s2, 1))})` : ""} ·
                     Asistencia: <strong>${selected.attendance === null ? "—" : esc(fmtNum(selected.attendance, 0)) + "%"}</strong>
                     ${selected.attendance_with_justified != null ? ` (+Justif: <strong>${esc(fmtNum(selected.attendance_with_justified, 1))}%</strong>)` : ""} ·
-                    Atrasos: <strong>${selected.tardies}</strong> (${esc(selected.tardies_time || "0 min")})
+                    Atrasos: <strong>${selected.tardies === null ? "Sin fuente" : selected.tardies}</strong> ${selected.tardies_time ? `(${esc(selected.tardies_time)})` : ""}
                   </div>
                 </div>
                 <button type="button" id="btnCloseStudentDetail" class="fp-btn fp-btn-ghost">Cerrar ficha</button>
@@ -1427,8 +1784,8 @@ function renderAnotaciones(details: DetailsPayload | null | undefined): string {
 function renderAtrasosYRiesgo(details: DetailsPayload | null | undefined): string {
   const tardies = details?.tardies_summary;
   const studentsTardy = [...(details?.students_detail || [])]
-    .filter((s) => s.tardies > 0)
-    .sort((a, b) => b.tardies - a.tardies);
+    .filter((s) => (s.tardies ?? 0) > 0)
+    .sort((a, b) => (b.tardies ?? 0) - (a.tardies ?? 0));
   const risks = details?.risk_students || [];
 
   return `
@@ -1581,6 +1938,7 @@ function renderNomina(rep: ReportData): string {
         </div>
         <div class="fp-controls">
           ${state.dirty ? `<span class="fp-pill fp-pill-gold">Cambios sin guardar</span>` : ""}
+          ${state.dash?.has_manual_edits ? `<button type="button" id="btnNominaRestore" class="fp-btn fp-btn-ghost">Restaurar oficial</button>` : ""}
           <button type="button" id="btnSaveDraft" class="fp-btn fp-btn-primary" ${state.busy ? "disabled" : ""}>Guardar cambios</button>
         </div>
       </div>
@@ -1698,14 +2056,167 @@ function renderSalidas(dash: DashboardPayload): string {
   `;
 }
 
+function renderModals(dash: DashboardPayload | null, rep: ReportData | null): string {
+  if (!state.activeModal) return "";
+
+  if (state.activeModal === "pre_export" && rep && dash) {
+    const rd = dash.export_readiness;
+    const blocking = rd?.blocking || [];
+    const critical = rd?.critical || [];
+    const warnings = rd?.warnings || [];
+    const diffs = rd?.draft_diffs || [];
+    const canProceed = !blocking.length && (!critical.length || state.allowCriticalExport);
+
+    return `
+      <div class="fp-modal-backdrop" id="fpModalBackdrop">
+        <div class="fp-modal" role="dialog" aria-modal="true" aria-label="Revisión previa a la exportación">
+          <div class="fp-modal-head">
+            <h2 class="fp-modal-title">Revisión previa antes de generar PPTX</h2>
+            <button type="button" id="btnCloseModal" class="fp-btn fp-btn-ghost">Cerrar</button>
+          </div>
+          <div class="fp-rec-card">
+            <div><strong>Destinatarios:</strong> <code>jefatura-interno.pptx</code> (equipo interno) y <code>jefatura-apoderados.pptx</code> (familias)</div>
+            <div><strong>Curso y período:</strong> ${esc(rep.course)} · ${esc(rep.period)} · Corte ${esc(rep.cutoff)}</div>
+            <div><strong>Nómina:</strong> ${rep.students.length} estudiante(s) · Origen: ${esc(dash.source_label)}</div>
+          </div>
+          ${
+            diffs.length
+              ? `<div class="fp-diff-box"><strong>Cambios manuales incluidos:</strong><ul>${diffs.map((d) => `<li>${esc(d)}</li>`).join("")}</ul></div>`
+              : ""
+          }
+          ${
+            blocking.length
+              ? `<div class="fp-warn-critical"><strong>Bloqueado:</strong><ul>${blocking.map((b) => `<li>${esc(b)}</li>`).join("")}</ul></div>`
+              : ""
+          }
+          ${
+            critical.length
+              ? `<div class="fp-warn-critical">
+                  <strong>Discrepancia crítica detectada:</strong>
+                  <ul>${critical.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>
+                  <label style="display:flex;align-items:center;gap:6px;margin-top:8px;font-weight:650">
+                    <input type="checkbox" id="chkAllowCriticalExport" ${state.allowCriticalExport ? "checked" : ""} />
+                    Confirmo que revisé los datos y quiero exportar como borrador explícito
+                  </label>
+                </div>`
+              : ""
+          }
+          ${
+            warnings.length
+              ? `<div class="fp-warn-banner"><strong>Fuentes o avisos pendientes (${warnings.length}):</strong><ul>${warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></div>`
+              : `<div class="fp-diff-box"><strong>Verificación limpia:</strong> Todas las comprobaciones básicas están completas.</div>`
+          }
+          <div class="fp-modal-foot">
+            <button type="button" id="btnCancelModal" class="fp-btn">Cancelar</button>
+            <button type="button" id="btnConfirmGeneratePpts" class="fp-btn fp-btn-primary" ${!canProceed || state.busy ? "disabled" : ""}>${ICONS.ppt} ${critical.length || warnings.length ? "Exportar borrador PPTX" : "Confirmar y generar PPTX"}</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  if (state.activeModal === "config") {
+    return `
+      <div class="fp-modal-backdrop" id="fpModalBackdrop">
+        <div class="fp-modal" role="dialog" aria-modal="true" aria-label="Configuración institucional y calendario">
+          <div class="fp-modal-head">
+            <h2 class="fp-modal-title">Configuración institucional y calendario</h2>
+            <button type="button" id="btnCloseModal" class="fp-btn fp-btn-ghost">Cerrar</button>
+          </div>
+          <div class="fp-meta-grid">
+            <label class="fp-field"><span>Establecimiento</span><input id="inpCfgSchoolName" class="fp-input" value="${esc(state.cfgSchoolName)}" /></label>
+            <label class="fp-field"><span>Año escolar</span><input id="inpCfgYear" type="number" min="2020" max="2100" class="fp-input" value="${esc(state.cfgYear)}" /></label>
+          </div>
+          <label class="fp-field">
+            <span>Curso de jefatura predeterminado (opcional)</span>
+            <select id="selCfgDefaultCourse" class="fp-select">
+              <option value="">-- Preguntar siempre --</option>
+              ${(dash?.courses_catalog || [])
+                .map((c) => `<option value="${esc(c.name)}" ${c.name === state.cfgDefaultCourse ? "selected" : ""}>${esc(c.name)}</option>`)
+                .join("")}
+            </select>
+          </label>
+          <div class="fp-meta-grid">
+            <label class="fp-field"><span>Inicio 1° Semestre</span><input id="inpCfgS1Start" class="fp-input" value="${esc(state.cfgS1Start)}" /></label>
+            <label class="fp-field"><span>Cierre 1° Semestre</span><input id="inpCfgS1End" class="fp-input" value="${esc(state.cfgS1End)}" /></label>
+            <label class="fp-field"><span>Inicio 2° Semestre</span><input id="inpCfgS2Start" class="fp-input" value="${esc(state.cfgS2Start)}" /></label>
+          </div>
+          <label class="fp-field">
+            <span>Bloqueo automático por inactividad (minutos, 0 = desactivado)</span>
+            <input id="inpCfgInactivity" type="number" min="0" max="120" class="fp-input" value="${esc(state.cfgInactivityMin)}" />
+          </label>
+          <div class="fp-modal-foot">
+            <button type="button" id="btnCancelModal" class="fp-btn">Cancelar</button>
+            <button type="button" id="btnSaveSchoolConfig" class="fp-btn fp-btn-primary" ${state.busy ? "disabled" : ""}>Guardar configuración</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  if (state.activeModal === "clear") {
+    const dlCount = dash?.downloads_count ?? 0;
+    const hasEdits = Boolean(dash?.has_manual_edits);
+    const hasBak = Boolean(dash?.has_backup);
+    return `
+      <div class="fp-modal-backdrop" id="fpModalBackdrop">
+        <div class="fp-modal" role="dialog" aria-modal="true" aria-label="Limpieza selectiva de datos locales">
+          <div class="fp-modal-head">
+            <h2 class="fp-modal-title">Limpieza selectiva de datos locales</h2>
+            <button type="button" id="btnCloseModal" class="fp-btn fp-btn-ghost">Cerrar</button>
+          </div>
+          <div class="fp-sub">Tus presentaciones PPTX guardadas en <code>${esc(dash?.out_dir || "")}</code> <strong>no</strong> se eliminan con estas opciones.</div>
+          <div class="fp-popover-actions-col">
+            ${
+              hasEdits
+                ? `<button type="button" class="fp-btn" data-clear-scope="draft_only">Solo descartar ajustes manuales y volver al corte oficial</button>`
+                : ""
+            }
+            <button type="button" class="fp-btn" data-clear-scope="downloads">Borrar descargas Excel temporales (${dlCount} archivo(s)) manteniendo el panel actual</button>
+            <button type="button" class="fp-btn" data-clear-scope="session">Limpiar sesión actual (nómina y detalles en pantalla)</button>
+            ${
+              hasBak
+                ? `<button type="button" class="fp-btn" data-clear-scope="backup">Eliminar respaldo del corte anterior</button>`
+                : ""
+            }
+            <button type="button" class="fp-btn fp-btn-ghost" style="color:var(--fp-coral)" data-clear-scope="all">Limpiar todo (sesión + descargas + respaldo)</button>
+          </div>
+          <div class="fp-modal-foot">
+            <button type="button" id="btnCancelModal" class="fp-btn">Cancelar</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  return "";
+}
+
 function render(): void {
   const root = document.getElementById("app");
   if (!root) return;
+
+  if (state.locked) {
+    root.innerHTML = `
+      <div class="fp-shell">
+        <div class="fp-lock-card">
+          ${SHIELD_SVG}
+          <h2 class="fp-title">Centro Jefatura bloqueado por inactividad</h2>
+          <p class="fp-sub">Las nóminas e incidentes de estudiantes están ocultos mientras el panel está inactivo.</p>
+          <button type="button" id="btnUnlockApp" class="fp-btn fp-btn-primary">Reanudar sesión</button>
+        </div>
+      </div>`;
+    document.getElementById("btnUnlockApp")?.addEventListener("click", () => {
+      state.locked = false;
+      resetInactivityTimer();
+      render();
+    });
+    return;
+  }
+
   const dash = state.dash;
   const rep = state.draft || dash?.report || null;
   const st = dash?.stats || null;
   const details = dash?.details || null;
   const fileCount = dash?.existing_files?.length || 0;
+  const schoolTitle = dash?.school_config?.school_name || state.cfgSchoolName || "Colegio Santa María";
 
   const syncPopover =
     state.openPopover === "sync"
@@ -1762,7 +2273,7 @@ function render(): void {
             <textarea id="txtJsonPaste" rows="3" class="fp-textarea" placeholder='{"course":"6° básico",...}'>${esc(state.jsonPasteDraft)}</textarea>
           </label>
           <div class="fp-popover-actions">
-            <button type="button" id="btnClearPrivate" class="fp-btn fp-btn-ghost">${ICONS.trash} Limpiar sesión</button>
+            <button type="button" id="btnOpenClearModal" class="fp-btn fp-btn-ghost">${ICONS.trash} Limpiar...</button>
             <button type="button" id="btnApplyJsonPaste" class="fp-btn fp-btn-primary">Cargar JSON</button>
           </div>
         </div>`
@@ -1833,6 +2344,11 @@ function render(): void {
         </div>`
       : "";
 
+  const projPrivateTabs: TabKey[] = ["estudiantes", "anotaciones", "atrasos", "nomina"];
+  if (state.projectorMode && projPrivateTabs.includes(state.tab)) {
+    state.tab = "resumen";
+  }
+
   let mainHtml = "";
   if (!dash) {
     mainHtml = `<section class="fp-panel fp-muted">Conectando con Centro Jefatura CSM...</section>`;
@@ -1840,6 +2356,13 @@ function render(): void {
     mainHtml = renderOnboarding();
   } else {
     mainHtml = renderSummaryStrip(rep, st, details);
+    if (state.projectorMode) {
+      mainHtml += `
+        <div class="fp-projector-bar">
+          <span>Modo Proyector activo: las fichas individuales, anotaciones y atrasos nominales están ocultos para reunión.</span>
+          <button type="button" id="btnExitProjector" class="fp-btn fp-btn-ghost">Salir de Proyector</button>
+        </div>`;
+    }
     if (state.tab === "resumen") mainHtml += renderResumen(rep, st, details);
     else if (state.tab === "asistencia") mainHtml += renderAsistenciaTab(rep, details);
     else if (state.tab === "estudiantes") mainHtml += renderEstudiantes(rep, details);
@@ -1852,6 +2375,17 @@ function render(): void {
 
   const annCount = details?.annotations_records?.length || 0;
   const riskCount = details?.risk_students?.length || 0;
+  const allTabs: [TabKey, string][] = [
+    ["resumen", "Resumen"],
+    ["asistencia", "Asistencia"],
+    ["estudiantes", `Estudiantes (${st?.total_students ?? 0})`],
+    ["anotaciones", `Anotaciones${annCount ? ` (${annCount})` : ""}`],
+    ["atrasos", `Atrasos y Riesgo${riskCount ? ` (${riskCount})` : ""}`],
+    ["rankings", "Rankings"],
+    ["nomina", "Nómina (PPT)"],
+    ["salidas", `Salidas (${fileCount})`],
+  ];
+  const visibleTabs = state.projectorMode ? allTabs.filter(([k]) => !projPrivateTabs.includes(k)) : allTabs;
 
   root.innerHTML = `
     <div class="fp-shell">
@@ -1860,7 +2394,7 @@ function render(): void {
           ${SHIELD_SVG}
           <div>
             <h1 class="fp-title">Centro Jefatura</h1>
-            <div class="fp-sub">Colegio Santa María · ${esc(rep ? `${rep.course} · ${rep.period}` : state.syncCourse)}${dash?.updated_at && dash.has_data ? ` · ${esc(dash.source_label)}` : ""}</div>
+            <div class="fp-sub">${esc(schoolTitle)} · ${esc(rep ? `${rep.course} · ${rep.period}` : state.syncCourse || "Sin curso seleccionado")}${dash?.updated_at && dash.has_data ? ` · ${esc(dash.source_label)}` : ""}</div>
           </div>
         </div>
         <div class="fp-controls">
@@ -1881,6 +2415,8 @@ function render(): void {
             ${filesPopover}
           </div>
           <button type="button" id="btnTopGenerate" class="fp-btn" ${!rep || state.busy ? "disabled" : ""}>${ICONS.ppt} PPTX</button>
+          <button type="button" id="btnToggleProjector" class="fp-btn ${state.projectorMode ? "fp-btn-primary" : "fp-btn-ghost"}" title="Ocultar casos individuales para proyectar en reunión">Proyector</button>
+          <button type="button" id="btnOpenConfigModal" class="fp-btn fp-btn-ghost" title="Configuración institucional y calendario escolar">Ajustes</button>
           <div class="fp-popover-anchor">
             <button type="button" id="btnToggleUpdate" class="fp-btn fp-btn-ghost" title="Buscar actualizaciones">v${esc(curVer)}${upd?.update_available ? " ●" : ""}</button>
             ${updatePopover}
@@ -1892,18 +2428,7 @@ function render(): void {
       ${
         dash?.has_data
           ? `<nav class="fp-tabs" role="tablist" aria-label="Vistas de Centro Jefatura">
-              ${(
-                [
-                  ["resumen", "Resumen"],
-                  ["asistencia", "Asistencia"],
-                  ["estudiantes", `Estudiantes (${st?.total_students ?? 0})`],
-                  ["anotaciones", `Anotaciones${annCount ? ` (${annCount})` : ""}`],
-                  ["atrasos", `Atrasos y Riesgo${riskCount ? ` (${riskCount})` : ""}`],
-                  ["rankings", "Rankings"],
-                  ["nomina", "Nómina (PPT)"],
-                  ["salidas", `Salidas (${fileCount})`],
-                ] as [TabKey, string][]
-              )
+              ${visibleTabs
                 .map(
                   ([key, label]) =>
                     `<button type="button" role="tab" aria-selected="${state.tab === key}" class="fp-tab ${state.tab === key ? "is-active" : ""}" data-tab="${key}">${label}</button>`
@@ -1915,6 +2440,7 @@ function render(): void {
 
       <div id="fpToast" role="status" aria-live="polite" class="fp-toast is-${state.toastTone} ${state.toast ? "is-visible" : ""}">${esc(state.toast)}</div>
       <main class="fp-stack">${mainHtml}</main>
+      ${renderModals(dash, rep)}
     </div>
   `;
 
@@ -1985,14 +2511,93 @@ function bindEvents(): void {
   document.getElementById("btnThemeToggle")?.addEventListener("click", () => {
     applyTheme(state.darkMode ? "light" : "dark");
   });
-  document.getElementById("btnTopGenerate")?.addEventListener("click", () => void handleGeneratePpts());
-  document.getElementById("btnPopoverGenerate")?.addEventListener("click", () => void handleGeneratePpts());
-  document.getElementById("btnGenSalidas")?.addEventListener("click", () => void handleGeneratePpts());
+  document.getElementById("btnToggleProjector")?.addEventListener("click", () => {
+    state.projectorMode = !state.projectorMode;
+    render();
+  });
+  document.getElementById("btnExitProjector")?.addEventListener("click", () => {
+    state.projectorMode = false;
+    render();
+  });
+  document.getElementById("btnOpenConfigModal")?.addEventListener("click", () => {
+    state.openPopover = null;
+    state.activeModal = "config";
+    render();
+  });
+  document.getElementById("btnTopGenerate")?.addEventListener("click", () => void openPreExportReview());
+  document.getElementById("btnPopoverGenerate")?.addEventListener("click", () => void openPreExportReview());
+  document.getElementById("btnGenSalidas")?.addEventListener("click", () => void openPreExportReview());
   document.getElementById("btnOnboardDemo")?.addEventListener("click", () => void handleLoadDemo());
   document.getElementById("btnPopoverDemo")?.addEventListener("click", () => void handleLoadDemo());
-  document.getElementById("btnClearPrivate")?.addEventListener("click", () => void handleClearData());
+  document.getElementById("btnOpenClearModal")?.addEventListener("click", () => {
+    state.openPopover = null;
+    state.activeModal = "clear";
+    render();
+  });
   document.getElementById("btnRefreshFiles")?.addEventListener("click", () => void refreshDashboard());
   document.getElementById("btnAttachSalidas")?.addEventListener("click", () => void attachOutputContext());
+  document.getElementById("btnRestoreOfficial")?.addEventListener("click", () => void handleRestoreOfficial());
+  document.getElementById("btnNominaRestore")?.addEventListener("click", () => void handleRestoreOfficial());
+  document.getElementById("btnRestoreBackup")?.addEventListener("click", () => void handleRestoreBackup());
+  document.getElementById("btnToggleReconcil")?.addEventListener("click", () => {
+    state.showReconcil = !state.showReconcil;
+    render();
+  });
+  document.getElementById("btnRetryFailedSources")?.addEventListener("click", () => {
+    const failed = state.dash?.sync_meta?.failed_sources || [];
+    if (failed.length) void handleFastSyncCdp(failed);
+  });
+
+  // Modals (pre-export, config, selective clear)
+  document.getElementById("btnCloseModal")?.addEventListener("click", () => {
+    state.activeModal = null;
+    render();
+  });
+  document.getElementById("btnCancelModal")?.addEventListener("click", () => {
+    state.activeModal = null;
+    render();
+  });
+  document.getElementById("fpModalBackdrop")?.addEventListener("click", (e) => {
+    if (e.target === e.currentTarget) {
+      state.activeModal = null;
+      render();
+    }
+  });
+  document.getElementById("chkAllowCriticalExport")?.addEventListener("change", (e) => {
+    state.allowCriticalExport = (e.target as HTMLInputElement).checked;
+    render();
+  });
+  document.getElementById("btnConfirmGeneratePpts")?.addEventListener("click", () => {
+    void handleGeneratePpts(state.allowCriticalExport);
+  });
+  document.getElementById("inpCfgSchoolName")?.addEventListener("input", (e) => {
+    state.cfgSchoolName = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpCfgYear")?.addEventListener("input", (e) => {
+    state.cfgYear = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("selCfgDefaultCourse")?.addEventListener("change", (e) => {
+    state.cfgDefaultCourse = (e.target as HTMLSelectElement).value;
+  });
+  document.getElementById("inpCfgS1Start")?.addEventListener("input", (e) => {
+    state.cfgS1Start = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpCfgS1End")?.addEventListener("input", (e) => {
+    state.cfgS1End = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpCfgS2Start")?.addEventListener("input", (e) => {
+    state.cfgS2Start = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpCfgInactivity")?.addEventListener("input", (e) => {
+    state.cfgInactivityMin = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("btnSaveSchoolConfig")?.addEventListener("click", () => void handleSaveSchoolConfig());
+  document.querySelectorAll<HTMLElement>("[data-clear-scope]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sc = btn.dataset.clearScope || "session";
+      void handleClearData(sc);
+    });
+  });
 
   // Sync popover controls
   document.getElementById("selSyncCourse")?.addEventListener("change", (e) => {
@@ -2227,6 +2832,9 @@ function bindEvents(): void {
     });
   }
 }
+
+document.addEventListener("pointerdown", resetInactivityTimer, { passive: true });
+document.addEventListener("keydown", resetInactivityTimer, { passive: true });
 
 document.addEventListener("click", (e) => {
   if (!state.openPopover) return;

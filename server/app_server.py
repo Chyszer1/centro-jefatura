@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import copy
 from datetime import datetime
+import glob
 import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -158,26 +161,58 @@ def compute_stats(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _default_settings() -> dict[str, Any]:
+    cur_year = datetime.now().year
+    return {
+        "out_dir": DEFAULT_OUT_DIR,
+        "sync_folder": DEFAULT_SYNC_FOLDER,
+        "school_name": "Colegio Santa María",
+        "institution_id": 21069,
+        "school_year": cur_year,
+        "default_course": "",
+        "s1_start": f"04-03-{cur_year}",
+        "s1_end": f"03-07-{cur_year}",
+        "s2_start": f"27-07-{cur_year}",
+        "inactivity_minutes": 0,
+        "courses_catalog": lirmi_exports.DEFAULT_COURSES_CATALOG,
+    }
+
+
+def _backup_file() -> str:
+    base = os.path.dirname(STATE_FILE) or DATA_DIR
+    return os.path.join(base, "last_valid_backup.json")
+
+
 def _load_settings() -> dict[str, Any]:
+    defaults = _default_settings()
     if os.path.isfile(SETTINGS_FILE):
         try:
             with open(SETTINGS_FILE, encoding="utf-8") as f:
                 data = json.load(f)
                 if isinstance(data, dict):
-                    return data
+                    merged = {**defaults, **data}
+                    if not isinstance(merged.get("courses_catalog"), list) or not merged["courses_catalog"]:
+                        merged["courses_catalog"] = defaults["courses_catalog"]
+                    return merged
         except Exception:
             pass
-    return {"out_dir": DEFAULT_OUT_DIR, "sync_folder": DEFAULT_SYNC_FOLDER}
+    return defaults
 
 
-def _save_settings(out_dir: str | None = None, sync_folder: str | None = None) -> None:
+def _save_settings(**updates: Any) -> dict[str, Any]:
     cur = _load_settings()
-    if out_dir is not None and out_dir.strip():
-        cur["out_dir"] = out_dir.strip()
-    if sync_folder is not None and sync_folder.strip():
-        cur["sync_folder"] = sync_folder.strip()
+    for k, v in updates.items():
+        if v is None:
+            continue
+        if isinstance(v, str):
+            if v.strip() or k in ("default_course",):
+                cur[k] = v.strip()
+        else:
+            cur[k] = v
+    os.makedirs(os.path.dirname(SETTINGS_FILE) or DATA_DIR, exist_ok=True)
     with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
         json.dump(cur, f, ensure_ascii=False, indent=2)
+    return cur
 
 
 def _load_state() -> dict[str, Any] | None:
@@ -214,6 +249,81 @@ def _save_details(details: dict[str, Any] | None) -> None:
         json.dump(details, f, ensure_ascii=False, indent=2)
 
 
+def _compute_report_diffs(official: dict[str, Any] | None, current: dict[str, Any]) -> tuple[list[str], bool]:
+    if not isinstance(official, dict):
+        return [], False
+    diffs: list[str] = []
+    for key, label in (
+        ("course", "Curso"),
+        ("period", "Período"),
+        ("cutoff", "Corte"),
+        ("classGrade", "Promedio curso"),
+        ("classAttendance", "Asistencia curso"),
+        ("positive", "Anot. positivas"),
+        ("negative", "Anot. negativas"),
+    ):
+        if official.get(key) != current.get(key):
+            diffs.append(f"{label}: {official.get(key)} → {current.get(key)}")
+
+    orig_students = official.get("students") or []
+    cur_students = current.get("students") or []
+    orig_names = [s.get("name", "") for s in orig_students]
+    cur_names = [s.get("name", "") for s in cur_students]
+    roster_changed = orig_names != cur_names
+    if roster_changed:
+        added = set(cur_names) - set(orig_names)
+        removed = set(orig_names) - set(cur_names)
+        if added:
+            diffs.append(f"Agregado(s) en nómina: {len(added)}")
+        if removed:
+            diffs.append(f"Quitado(s) de nómina: {len(removed)}")
+        if not added and not removed:
+            diffs.append("Orden o nombres de nómina modificados")
+
+    orig_map = {s.get("name", ""): s for s in orig_students}
+    st_changes = 0
+    for s in cur_students:
+        o = orig_map.get(s.get("name", ""))
+        if o and (o.get("grade") != s.get("grade") or o.get("attendance") != s.get("attendance")):
+            st_changes += 1
+    if st_changes:
+        diffs.append(f"{st_changes} estudiante(s) con nota o asistencia editada")
+    return diffs, roster_changed
+
+
+def _backup_current_state() -> None:
+    cur = _load_state()
+    if cur is None or cur.get("is_demo"):
+        return
+    bak = {
+        "backed_up_at": datetime.now().strftime("%d-%m-%Y %H:%M:%S"),
+        "state": cur,
+        "details": _load_details(),
+    }
+    os.makedirs(os.path.dirname(_backup_file()) or DATA_DIR, exist_ok=True)
+    with open(_backup_file(), "w", encoding="utf-8") as f:
+        json.dump(bak, f, ensure_ascii=False, indent=2)
+
+
+def _has_backup() -> dict[str, Any] | None:
+    bp = _backup_file()
+    if not os.path.isfile(bp):
+        return None
+    try:
+        with open(bp, encoding="utf-8") as f:
+            raw = json.load(f)
+        st = raw.get("state") or {}
+        rep = st.get("report") or {}
+        return {
+            "backed_up_at": raw.get("backed_up_at", ""),
+            "course": rep.get("course", ""),
+            "period": rep.get("period", ""),
+            "cutoff": rep.get("cutoff", ""),
+        }
+    except Exception:
+        return None
+
+
 def _save_state(
     report: dict[str, Any],
     is_demo: bool = False,
@@ -221,12 +331,26 @@ def _save_state(
     sync_meta: dict[str, Any] | None = None,
     details: dict[str, Any] | None = None,
     preserve_details: bool = False,
+    official_report: dict[str, Any] | None = None,
+    official_source_label: str | None = None,
+    official_updated_at: str | None = None,
+    has_manual_edits: bool = False,
+    draft_diffs: list[str] | None = None,
+    details_stale: bool = False,
 ) -> dict[str, Any]:
     validate_report(report)
+    now_str = datetime.now().strftime("%d-%m-%Y %H:%M")
+    off_rep = copy.deepcopy(official_report if official_report is not None else report)
     state: dict[str, Any] = {
-        "updated_at": datetime.now().strftime("%d-%m-%Y %H:%M"),
+        "updated_at": now_str,
         "is_demo": is_demo,
         "source_label": source_label,
+        "official_source_label": official_source_label or source_label,
+        "official_updated_at": official_updated_at or now_str,
+        "has_manual_edits": has_manual_edits,
+        "draft_diffs": draft_diffs or [],
+        "details_stale": details_stale,
+        "official_report": off_rep,
         "report": report,
     }
     if sync_meta is not None:
@@ -297,17 +421,70 @@ def _demo_report() -> dict[str, Any]:
     }
 
 
+def _build_export_readiness(state: dict[str, Any], details: dict[str, Any] | None) -> dict[str, Any]:
+    report = state["report"]
+    sync_meta = state.get("sync_meta") or {}
+    reconcil = (details or {}).get("reconciliation") or {}
+    blocking: list[str] = []
+    critical: list[str] = []
+    warnings: list[str] = []
+
+    if not report.get("students"):
+        blocking.append("La nómina no tiene estudiantes registrados.")
+    if reconcil.get("course_verified") is False:
+        critical.append("El curso de la planilla de calificaciones no coincide con el curso seleccionado.")
+    if reconcil.get("period_verified") is False:
+        critical.append("Las columnas de notas (X1/X2/XF) no coinciden con el período seleccionado.")
+    if state.get("details_stale"):
+        warnings.append("Se modificó la nómina manualmente respecto al corte conciliado de Lirmi.")
+    if state.get("has_manual_edits"):
+        warnings.append("Incluye ajustes manuales respecto al corte oficial original.")
+    if sync_meta.get("is_partial"):
+        warnings.append("El corte actual proviene de una sincronización parcial con fuentes pendientes.")
+    for w in (sync_meta.get("warnings") or []):
+        if w not in warnings:
+            warnings.append(w)
+
+    return {
+        "can_export_clean": not blocking and not critical and not warnings,
+        "has_blocking": bool(blocking),
+        "has_critical": bool(critical),
+        "blocking": blocking,
+        "critical": critical,
+        "warnings": warnings,
+        "draft_diffs": list(state.get("draft_diffs") or []),
+        "is_partial": bool(sync_meta.get("is_partial")),
+        "details_stale": bool(state.get("details_stale")),
+    }
+
+
 def _dashboard_payload(out_dir: str = "") -> dict[str, Any]:
     settings = _load_settings()
     resolved_out = out_dir.strip() if out_dir and out_dir.strip() else settings.get("out_dir", DEFAULT_OUT_DIR)
     sync_folder = settings.get("sync_folder", DEFAULT_SYNC_FOLDER)
     state = _load_state()
     rb = updater._latest_rollback_backup(DATA_DIR)
+    backup_info = _has_backup()
+    sync_dir = os.path.join(DATA_DIR, "cdp_latest_exports")
+    downloads_count = len(glob.glob(os.path.join(sync_dir, "*.xlsx"))) if os.path.isdir(sync_dir) else 0
     base = {
         "out_dir": resolved_out,
         "sync_folder": sync_folder,
-        "courses_catalog": lirmi_exports.SANTA_MARIA_2026_COURSES,
+        "school_config": {
+            "school_name": settings.get("school_name", "Colegio Santa María"),
+            "institution_id": settings.get("institution_id"),
+            "school_year": int(settings.get("school_year") or datetime.now().year),
+            "default_course": settings.get("default_course", ""),
+            "s1_start": settings.get("s1_start", f"04-03-{datetime.now().year}"),
+            "s1_end": settings.get("s1_end", f"03-07-{datetime.now().year}"),
+            "s2_start": settings.get("s2_start", f"27-07-{datetime.now().year}"),
+            "inactivity_minutes": int(settings.get("inactivity_minutes") or 0),
+        },
+        "courses_catalog": settings.get("courses_catalog") or lirmi_exports.DEFAULT_COURSES_CATALOG,
         "existing_files": _list_pptx_files(resolved_out),
+        "has_backup": bool(backup_info),
+        "backup_info": backup_info,
+        "downloads_count": downloads_count,
         "app_version": version.APP_VERSION,
         "github_repo": updater._resolve_repo(DATA_DIR),
         "self_update_supported": updater.can_self_update(),
@@ -322,22 +499,35 @@ def _dashboard_payload(out_dir: str = "") -> dict[str, Any]:
             "is_demo": False,
             "updated_at": "Sin datos cargados",
             "source_label": "Esperando conciliación",
+            "official_source_label": "",
+            "official_updated_at": "",
+            "has_manual_edits": False,
+            "draft_diffs": [],
+            "details_stale": False,
             "sync_meta": None,
+            "export_readiness": None,
             "report": None,
             "stats": None,
             "details": None,
         }
     report = state["report"]
+    details = _load_details()
     return {
         **base,
         "has_data": True,
         "is_demo": bool(state.get("is_demo", False)),
         "updated_at": state.get("updated_at", ""),
         "source_label": state.get("source_label", "Sesión local"),
+        "official_source_label": state.get("official_source_label", state.get("source_label", "")),
+        "official_updated_at": state.get("official_updated_at", state.get("updated_at", "")),
+        "has_manual_edits": bool(state.get("has_manual_edits", False)),
+        "draft_diffs": list(state.get("draft_diffs") or []),
+        "details_stale": bool(state.get("details_stale", False)),
         "sync_meta": state.get("sync_meta"),
+        "export_readiness": _build_export_readiness(state, details),
         "report": report,
         "stats": compute_stats(report),
-        "details": _load_details(),
+        "details": details,
     }
 
 
@@ -423,6 +613,68 @@ def launch_lirmi_cdp(cdp_url: str = "") -> CallToolResult:
 
 
 @mcp.tool(
+    name="save_school_config",
+    title="Guardar configuración institucional y calendario",
+    meta={"ui": {"visibility": ["app"]}},
+)
+def save_school_config(
+    school_name: str = "",
+    school_year: int | None = None,
+    institution_id: int | None = None,
+    default_course: str | None = None,
+    s1_start: str = "",
+    s1_end: str = "",
+    s2_start: str = "",
+    inactivity_minutes: int | None = None,
+    courses_catalog: list[dict[str, Any]] | None = None,
+) -> CallToolResult:
+    cur = _load_settings()
+    yr = int(school_year) if (school_year and 2020 <= int(school_year) <= 2100) else int(cur.get("school_year") or datetime.now().year)
+    s1s = s1_start.strip() or f"04-03-{yr}"
+    s1e = s1_end.strip() or f"03-07-{yr}"
+    s2s = s2_start.strip() or f"27-07-{yr}"
+    dt_s1s = jefatura_cdp_sync._parse_date_dmy_or_iso(s1s)
+    dt_s1e = jefatura_cdp_sync._parse_date_dmy_or_iso(s1e)
+    dt_s2s = jefatura_cdp_sync._parse_date_dmy_or_iso(s2s)
+    if not (dt_s1s and dt_s1e and dt_s2s):
+        raise ValueError("Formato de fecha inválido en calendario escolar (usa DD-MM-AAAA).")
+    if dt_s1s > dt_s1e:
+        raise ValueError("El inicio del 1° semestre debe ser anterior o igual al término del 1° semestre.")
+    if dt_s1e >= dt_s2s:
+        raise ValueError("El inicio del 2° semestre debe ser posterior al cierre del 1° semestre.")
+
+    updates: dict[str, Any] = {
+        "school_year": yr,
+        "s1_start": dt_s1s.strftime("%d-%m-%Y"),
+        "s1_end": dt_s1e.strftime("%d-%m-%Y"),
+        "s2_start": dt_s2s.strftime("%d-%m-%Y"),
+    }
+    if school_name.strip():
+        updates["school_name"] = school_name.strip()[:120]
+    if institution_id is not None and int(institution_id) > 0:
+        updates["institution_id"] = int(institution_id)
+    if default_course is not None:
+        updates["default_course"] = default_course.strip()[:120]
+    if inactivity_minutes is not None:
+        updates["inactivity_minutes"] = max(0, min(120, int(inactivity_minutes)))
+    if courses_catalog is not None and len(courses_catalog) > 0:
+        clean_cat: list[dict[str, Any]] = []
+        for item in courses_catalog:
+            cname = str(item.get("name") or "").strip()
+            cid = item.get("grupo_id") if "grupo_id" in item else item.get("id")
+            if cname and cid:
+                clean_cat.append({"name": cname, "short": str(item.get("short") or cname), "grupo_id": int(cid)})
+        if clean_cat:
+            updates["courses_catalog"] = clean_cat
+
+    _save_settings(**updates)
+    return CallToolResult(
+        content=[TextContent(type="text", text="Configuración institucional guardada.")],
+        structuredContent=_dashboard_payload(),
+    )
+
+
+@mcp.tool(
     name="sync_jefatura_fast_cdp",
     title="Sincronizar rápido Jefatura desde Lirmi (CDP)",
     description=(
@@ -432,44 +684,82 @@ def launch_lirmi_cdp(cdp_url: str = "") -> CallToolResult:
     meta={"ui": {"visibility": ["model", "app"]}},
 )
 def sync_jefatura_fast_cdp(
-    course: str = "6° Básico A",
-    period: str = "Segundo semestre 2026",
+    course: str = "",
+    period: str = "",
     start_date: str = "",
     cutoff: str = "",
     cdp_url: str = "",
+    only_sources: list[str] | None = None,
 ) -> CallToolResult:
+    settings = _load_settings()
+    req_course = course.strip() or str(settings.get("default_course") or "").strip()
+    cur_yr = int(settings.get("school_year") or datetime.now().year)
+    req_period = period.strip() or f"Segundo semestre {cur_yr}"
+
     res = jefatura_cdp_sync.sync_jefatura_fast_cdp(
         DATA_DIR,
-        course=course,
-        period=period,
+        course=req_course,
+        period=req_period,
         start_date=start_date,
         cutoff=cutoff,
         cdp_url=cdp_url.strip() or None,
+        courses_catalog=settings.get("courses_catalog"),
+        configured_institution_id=settings.get("institution_id"),
+        s1_start_default=settings.get("s1_start", ""),
+        s1_end_default=settings.get("s1_end", ""),
+        s2_start_default=settings.get("s2_start", ""),
+        only_sources=only_sources,
     )
     if res.get("status") != "OK":
         return CallToolResult(
             content=[TextContent(type="text", text=res.get("message", "No se pudo sincronizar."))],
-            structuredContent={"sync_status": res.get("status"), "sync_message": res.get("message")},
+            structuredContent={
+                "sync_status": res.get("status"),
+                "sync_message": res.get("message"),
+                "source_statuses": res.get("source_statuses"),
+                "cursos_detected": res.get("cursos_detected"),
+            },
         )
 
+    cfg_updates: dict[str, Any] = {"default_course": res["course"]}
+    if res.get("institucion_id"):
+        cfg_updates["institution_id"] = int(res["institucion_id"])
+    detected = res.get("cursos_detected") or []
+    if detected:
+        cfg_updates["courses_catalog"] = [
+            {"name": c["name"], "short": c["name"], "grupo_id": int(c["id"])} for c in detected if c.get("name") and c.get("id")
+        ]
+    _save_settings(**cfg_updates)
+
+    _backup_current_state()
     report = validate_report(res["report"])
     details = res.get("details")
     sync_meta = {
         "sources_detected": res.get("sources_detected"),
+        "source_statuses": res.get("source_statuses"),
+        "failed_sources": res.get("failed_sources", []),
+        "is_partial": bool(res.get("is_partial")),
+        "start_iso": res.get("start_iso"),
+        "end_iso": res.get("end_iso"),
         "warnings": res.get("warnings", []),
         "elapsed_s": res.get("elapsed_s"),
     }
+    label = (
+        f"Lirmi CDP parcial ({res.get('elapsed_s', '?')}s)"
+        if res.get("is_partial")
+        else f"Lirmi CDP rápido ({res.get('elapsed_s', '?')}s)"
+    )
     _save_state(
         report,
         is_demo=False,
-        source_label=f"Lirmi CDP rápido ({res.get('elapsed_s', '?')}s)",
+        source_label=label,
         sync_meta=sync_meta,
         details=details,
     )
     dash = _dashboard_payload()
     dash["sync_status"] = "OK"
     dash["sync_message"] = (
-        f"Sincronizado en {res.get('elapsed_s', '?')}s: {report['course']} ({len(report['students'])} activos)."
+        f"Sincronizado{' parcialmente' if res.get('is_partial') else ''} en {res.get('elapsed_s', '?')}s: {report['course']} ({len(report['students'])} activos)."
     )
     st = dash["stats"]
     return CallToolResult(
@@ -500,9 +790,11 @@ def sync_from_lirmi_exports(
 ) -> CallToolResult:
     parsed = lirmi_exports.sync_from_folder(folder_path, course=course, period=period, cutoff=cutoff)
     report = validate_report(parsed["report"])
+    _backup_current_state()
     _save_settings(sync_folder=parsed["sources_detected"]["folder"])
     sync_meta = {
         "sources_detected": parsed["sources_detected"],
+        "is_partial": bool(parsed["warnings"]),
         "warnings": parsed["warnings"],
     }
     _save_state(
@@ -549,6 +841,7 @@ def load_jefatura_json(json_path: str = "", data: dict[str, Any] | None = None) 
     else:
         raise ValueError("Debes indicar 'json_path' o entregar el objeto 'data'.")
 
+    _backup_current_state()
     _save_state(payload, is_demo=False, source_label=source_label, details=None)
     dash = _dashboard_payload()
     st = dash["stats"]
@@ -571,10 +864,98 @@ def save_jefatura_draft(report: dict[str, Any], out_dir: str = "") -> CallToolRe
     validate_report(report)
     if out_dir and out_dir.strip():
         _save_settings(out_dir=out_dir.strip())
-    _save_state(report, is_demo=False, source_label="Editado en panel", preserve_details=True)
+
+    prev = _load_state()
+    prev_sync_meta = prev.get("sync_meta") if prev else None
+    official_rep = (prev.get("official_report") or prev.get("report")) if (prev and not prev.get("is_demo")) else None
+    official_label = (prev.get("official_source_label") or prev.get("source_label")) if prev else "Edición en panel"
+    official_updated = (prev.get("official_updated_at") or prev.get("updated_at")) if prev else None
+
+    diffs, roster_changed = _compute_report_diffs(official_rep, report)
+    details = _load_details()
+    details_stale = False
+    if details is not None:
+        if roster_changed or (prev and prev.get("details_stale")):
+            details_stale = True
+            details["details_stale"] = True
+            details["stale_reason"] = (
+                "La nómina fue editada manualmente respecto al corte conciliado de Lirmi; las fichas individuales deben re-sincronizarse."
+            )
+            _save_details(details)
+
+    if official_rep is not None:
+        label = f"{official_label} (borrador editado)" if diffs else official_label
+    else:
+        label = "Editado en panel"
+
+    _save_state(
+        report,
+        is_demo=bool(prev.get("is_demo", False)) if prev else False,
+        source_label=label,
+        sync_meta=prev_sync_meta,
+        preserve_details=True,
+        official_report=official_rep,
+        official_source_label=official_label,
+        official_updated_at=official_updated,
+        has_manual_edits=bool(diffs),
+        draft_diffs=diffs,
+        details_stale=details_stale,
+    )
     return CallToolResult(
-        content=[TextContent(type="text", text="Cambios guardados.")],
+        content=[TextContent(type="text", text="Cambios guardados conservando el corte oficial y advertencias.")],
         structuredContent=_dashboard_payload(out_dir),
+    )
+
+
+@mcp.tool(name="restore_official_report", title="Restaurar corte oficial original", meta={"ui": {"visibility": ["app"]}})
+def restore_official_report() -> CallToolResult:
+    prev = _load_state()
+    if prev is None:
+        raise ValueError("No hay datos cargados para restaurar.")
+    official_rep = prev.get("official_report") or prev.get("report")
+    official_label = prev.get("official_source_label") or prev.get("source_label") or "Corte oficial"
+    official_updated = prev.get("official_updated_at") or prev.get("updated_at")
+    details = _load_details()
+    if details is not None and details.get("details_stale"):
+        details["details_stale"] = False
+        details.pop("stale_reason", None)
+        _save_details(details)
+    _save_state(
+        official_rep,
+        is_demo=bool(prev.get("is_demo", False)),
+        source_label=official_label,
+        sync_meta=prev.get("sync_meta"),
+        preserve_details=True,
+        official_report=official_rep,
+        official_source_label=official_label,
+        official_updated_at=official_updated,
+        has_manual_edits=False,
+        draft_diffs=[],
+        details_stale=False,
+    )
+    return CallToolResult(
+        content=[TextContent(type="text", text="Se restauraron los datos oficiales originales del corte.")],
+        structuredContent=_dashboard_payload(),
+    )
+
+
+@mcp.tool(name="restore_last_valid_snapshot", title="Restaurar último corte respaldado", meta={"ui": {"visibility": ["app"]}})
+def restore_last_valid_snapshot() -> CallToolResult:
+    bp = _backup_file()
+    if not os.path.isfile(bp):
+        raise FileNotFoundError("No existe un respaldo de corte anterior disponible.")
+    with open(bp, encoding="utf-8") as f:
+        raw = json.load(f)
+    st = raw.get("state")
+    if not isinstance(st, dict) or "report" not in st:
+        raise ValueError("El archivo de respaldo está dañado.")
+    validate_report(st["report"])
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=2)
+    _save_details(raw.get("details"))
+    return CallToolResult(
+        content=[TextContent(type="text", text="Se restauró el corte anterior respaldado.")],
+        structuredContent=_dashboard_payload(),
     )
 
 
@@ -588,13 +969,30 @@ def load_demo_sample() -> CallToolResult:
 
 
 @mcp.tool(name="clear_jefatura_data", title="Limpiar datos temporales de jefatura", meta={"ui": {"visibility": ["app"]}})
-def clear_jefatura_data() -> CallToolResult:
-    if os.path.isfile(STATE_FILE):
-        os.remove(STATE_FILE)
-    if os.path.isfile(DETAILS_FILE):
-        os.remove(DETAILS_FILE)
+def clear_jefatura_data(scope: str = "session") -> CallToolResult:
+    clean_scope = (scope or "session").strip().lower()
+    msg = "Datos temporales de sesión eliminados."
+    if clean_scope == "draft_only":
+        return restore_official_report()
+    if clean_scope in ("session", "all"):
+        if os.path.isfile(STATE_FILE):
+            os.remove(STATE_FILE)
+        if os.path.isfile(DETAILS_FILE):
+            os.remove(DETAILS_FILE)
+    if clean_scope in ("downloads", "all"):
+        sync_dir = os.path.join(DATA_DIR, "cdp_latest_exports")
+        if os.path.isdir(sync_dir):
+            for fp in glob.glob(os.path.join(sync_dir, "*.xlsx")):
+                os.remove(fp)
+        msg = "Descargas temporales eliminadas." if clean_scope == "downloads" else "Sesión y descargas temporales eliminadas."
+    if clean_scope in ("backup", "all"):
+        bp = _backup_file()
+        if os.path.isfile(bp):
+            os.remove(bp)
+        if clean_scope == "backup":
+            msg = "Respaldo de corte anterior eliminado."
     return CallToolResult(
-        content=[TextContent(type="text", text="Datos temporales eliminados.")],
+        content=[TextContent(type="text", text=msg)],
         structuredContent=_dashboard_payload(),
     )
 
@@ -611,11 +1009,18 @@ def _slugify_folder(text: str) -> str:
     description="Ejecuta scripts/generar.cjs con los datos validados actuales y crea jefatura-interno.pptx y jefatura-apoderados.pptx en la carpeta destino.",
     meta={"ui": {"visibility": ["model", "app"]}},
 )
-def generate_jefatura_ppts(out_dir: str = "", create_subfolder: bool = True) -> CallToolResult:
+def generate_jefatura_ppts(out_dir: str = "", create_subfolder: bool = True, allow_critical: bool = False) -> CallToolResult:
     state = _load_state()
     if state is None:
         raise ValueError("No hay datos de curso cargados en Centro Jefatura.")
     report = validate_report(state["report"])
+    details = _load_details()
+    readiness = _build_export_readiness(state, details)
+    if readiness["has_blocking"]:
+        raise ValueError("No se puede exportar PPTX: " + " | ".join(readiness["blocking"]))
+    if readiness["has_critical"] and not allow_critical:
+        raise ValueError("Exportación bloqueada por discrepancia crítica: " + " | ".join(readiness["critical"]))
+
     settings = _load_settings()
     base_dir = os.path.abspath(out_dir.strip() if out_dir and out_dir.strip() else settings.get("out_dir", DEFAULT_OUT_DIR))
     _save_settings(out_dir=base_dir)

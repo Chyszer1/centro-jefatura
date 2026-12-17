@@ -9,6 +9,7 @@ import itertools
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 import urllib.request
@@ -152,33 +153,57 @@ def launch_lirmi_browser(data_dir: str, cdp_url: str | None = None) -> dict[str,
     }
 
 
-def _to_iso_date(date_str: str, fallback: str) -> str:
+def _parse_date_dmy_or_iso(date_str: str) -> datetime | None:
     raw = (date_str or "").strip()
     if not raw:
-        return fallback
-    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", raw)
-    if m:
-        return raw
-    m = re.match(r"^(\d{2})[-/](\d{2})[-/](\d{4})$", raw)
-    if m:
-        return f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
-    return fallback
+        return None
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+    return None
 
 
-def _resolve_course_id(course_name: str, cursos_detected: list[dict[str, Any]]) -> tuple[str, int]:
+def _to_iso_date(date_str: str, fallback: str) -> str:
+    parsed = _parse_date_dmy_or_iso(date_str)
+    return parsed.strftime("%Y-%m-%d") if parsed else fallback
+
+
+def _resolve_course_id(
+    course_name: str,
+    cursos_detected: list[dict[str, Any]],
+    catalog: list[dict[str, Any]] | None = None,
+) -> tuple[str, int] | None:
+    """Resolve course name unambiguously from live Lirmi list or explicit catalog."""
     target = lirmi_exports.norm_text(course_name)
-    for c in cursos_detected:
-        if lirmi_exports._course_matches(c.get("name", ""), course_name):
-            return c["name"], int(c["id"])
-    for c in lirmi_exports.SANTA_MARIA_2026_COURSES:
-        if lirmi_exports._course_matches(c["name"], course_name) or lirmi_exports._course_matches(c["short"], course_name):
-            return c["name"], int(c["grupo_id"])
-    if "6" in target:
-        return "6° Básico A", 250892
-    return (course_name or "6° Básico A", 250892)
+    if not target:
+        return None
+
+    for pool in (cursos_detected, catalog if not cursos_detected else []):
+        if not pool:
+            continue
+        # 1. Prefer exact normalized match
+        exact_matches: list[tuple[str, int]] = []
+        fuzzy_matches: list[tuple[str, int]] = []
+        for c in pool:
+            cname = str(c.get("name") or "")
+            cshort = str(c.get("short") or "")
+            cid = c.get("id") if "id" in c else c.get("grupo_id")
+            if not cname or not cid:
+                continue
+            if lirmi_exports.norm_text(cname) == target or (cshort and lirmi_exports.norm_text(cshort) == target):
+                exact_matches.append((cname, int(cid)))
+            elif lirmi_exports._course_matches(cname, course_name) or (cshort and lirmi_exports._course_matches(cshort, course_name)):
+                fuzzy_matches.append((cname, int(cid)))
+        if len(exact_matches) == 1:
+            return exact_matches[0]
+        if len(fuzzy_matches) == 1:
+            return fuzzy_matches[0]
+    return None
 
 
-async def _cdp_inspect_and_cookies(cdp_url: str, curso_id: int) -> dict[str, Any]:
+async def _cdp_inspect_and_cookies(cdp_url: str, curso_id: int | None = None) -> dict[str, Any]:
     with urllib.request.urlopen(f"{cdp_url}/json/list", timeout=4) as resp:
         pages = json.loads(resp.read().decode("utf-8"))
 
@@ -232,7 +257,11 @@ async def _cdp_inspect_and_cookies(cdp_url: str, curso_id: int) -> dict[str, Any
                 "message": "Inicia sesión manualmente en la ventana de Chrome Lirmi y vuelve a presionar 'Sincronizar rápido'.",
             }
 
-        target_url = f"https://reflexion.lirmi.com/calificaciones/cursos?curso_id={curso_id}"
+        target_url = (
+            f"https://reflexion.lirmi.com/calificaciones/cursos?curso_id={curso_id}"
+            if curso_id
+            else "https://reflexion.lirmi.com/calificaciones/cursos"
+        )
         if "reflexion.lirmi.com" not in cur_url:
             await call("Page.navigate", {"url": target_url})
             for _ in range(28):
@@ -264,7 +293,7 @@ async def _cdp_inspect_and_cookies(cdp_url: str, curso_id: int) -> dict[str, Any
           document.querySelectorAll('select option').forEach(opt => {
             const val = Number(opt.value);
             const txt = (opt.textContent || '').trim();
-            if (Number.isInteger(val) && val > 1000 && /(básico|medio|transición|kinder)/i.test(txt)) {
+            if (Number.isInteger(val) && val > 1000 && /(básico|basico|medio|transición|transicion|kinder)/i.test(txt)) {
               cursos.push({ id: val, name: txt });
             }
           });
@@ -291,7 +320,7 @@ async def _cdp_inspect_and_cookies(cdp_url: str, curso_id: int) -> dict[str, Any
 
         return {
             "status": "READY",
-            "institucion_id": int(meta.get("institucionId") or 21069),
+            "institucion_id": int(meta["institucionId"]) if meta.get("institucionId") else None,
             "cursos_detected": meta.get("cursos") or [],
             "cookies": cookies,
         }
@@ -299,14 +328,45 @@ async def _cdp_inspect_and_cookies(cdp_url: str, curso_id: int) -> dict[str, Any
 
 def sync_jefatura_fast_cdp(
     data_dir: str,
-    course: str = "6° Básico A",
-    period: str = "Segundo semestre 2026",
+    course: str = "",
+    period: str = "",
     start_date: str = "",
     cutoff: str = "",
     cdp_url: str | None = None,
+    courses_catalog: list[dict[str, Any]] | None = None,
+    configured_institution_id: int | None = None,
+    s1_start_default: str = "",
+    s1_end_default: str = "",
+    s2_start_default: str = "",
+    only_sources: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Download all official Jefatura Excel reports in parallel via authenticated CDP cookies."""
+    """Download official Jefatura Excel reports in parallel into staging before replacing current state."""
     t0 = time.perf_counter()
+    if not course.strip():
+        return {
+            "status": "COURSE_NOT_RESOLVED",
+            "message": "Debes seleccionar explícitamente el curso de jefatura antes de sincronizar.",
+        }
+
+    # Validate explicit date inputs before opening/downloading
+    dt_start_arg = _parse_date_dmy_or_iso(start_date) if start_date.strip() else None
+    dt_cutoff_arg = _parse_date_dmy_or_iso(cutoff) if cutoff.strip() else None
+    if start_date.strip() and not dt_start_arg:
+        return {
+            "status": "INVALID_DATE_RANGE",
+            "message": f"Fecha de inicio inválida: '{start_date}'. Usa formato DD-MM-AAAA.",
+        }
+    if cutoff.strip() and not dt_cutoff_arg:
+        return {
+            "status": "INVALID_DATE_RANGE",
+            "message": f"Fecha de corte inválida: '{cutoff}'. Usa formato DD-MM-AAAA.",
+        }
+    if dt_start_arg and dt_cutoff_arg and dt_start_arg > dt_cutoff_arg:
+        return {
+            "status": "INVALID_DATE_RANGE",
+            "message": f"El rango de fechas es inválido: inicio ({start_date}) posterior al corte ({cutoff}).",
+        }
+
     active_cdp = _resolve_cdp_url(data_dir, preferred_url=cdp_url)
     if not active_cdp:
         return {
@@ -314,16 +374,42 @@ def sync_jefatura_fast_cdp(
             "message": "Chrome Lirmi no está abierto. Presiona 'Abrir Chrome Lirmi', inicia sesión y vuelve a sincronizar.",
         }
 
-    resolved_course, grupo_id = _resolve_course_id(course, [])
-    info = asyncio.run(_cdp_inspect_and_cookies(active_cdp, grupo_id))
+    catalog_pool = courses_catalog if courses_catalog is not None else lirmi_exports.DEFAULT_COURSES_CATALOG
+    hint_course = _resolve_course_id(course, [], catalog_pool)
+    info = asyncio.run(_cdp_inspect_and_cookies(active_cdp, hint_course[1] if hint_course else None))
     if info.get("status") != "READY":
         return info
 
-    if info.get("cursos_detected"):
-        resolved_course, grupo_id = _resolve_course_id(course, info["cursos_detected"])
+    detected_cursos = info.get("cursos_detected") or []
+    resolved = _resolve_course_id(course, detected_cursos, catalog_pool)
+    if not resolved:
+        return {
+            "status": "COURSE_NOT_RESOLVED",
+            "cursos_detected": detected_cursos,
+            "message": (
+                f"No se pudo identificar sin ambigüedad el curso '{course}' en Lirmi. "
+                + (
+                    f"Cursos detectados: {', '.join(c['name'] for c in detected_cursos[:8])}."
+                    if detected_cursos
+                    else "Verifica la configuración institucional de cursos."
+                )
+            ),
+        }
+    resolved_course, grupo_id = resolved
 
-    inst_id = int(info.get("institucion_id") or 21069)
-    p_low = lirmi_exports.norm_text(period)
+    inst_id = info.get("institucion_id") or configured_institution_id
+    if not inst_id:
+        return {
+            "status": "INSTITUTION_NOT_RESOLVED",
+            "message": "No se detectó el ID de establecimiento en Lirmi ni hay uno configurado en Ajustes.",
+        }
+    inst_id = int(inst_id)
+
+    cur_year = datetime.now().year
+    p_low = lirmi_exports.norm_text(period or f"Segundo semestre {cur_year}")
+    yr_m = re.search(r"(20\d{2})", period or "")
+    target_year = yr_m.group(1) if yr_m else str(cur_year)
+
     if any(k in p_low for k in ("anual", "completo", "todos")):
         periodo_id: int | None = None
     elif "primer" in p_low:
@@ -331,13 +417,26 @@ def sync_jefatura_fast_cdp(
     else:
         periodo_id = 2
 
+    resolved_period = period.strip() or (
+        f"Año completo {target_year}" if periodo_id is None else (f"Primer semestre {target_year}" if periodo_id == 1 else f"Segundo semestre {target_year}")
+    )
+
     today_dmY = datetime.now().strftime("%d-%m-%Y")
     today_iso = datetime.now().strftime("%Y-%m-%d")
-    resolved_cutoff_dmY = cutoff.strip() or (f"03-07-{today_iso[:4]}" if periodo_id == 1 else today_dmY)
+    s1_start_fallback = _to_iso_date(s1_start_default, f"{target_year}-03-04")
+    s1_end_fallback = s1_end_default.strip() or f"03-07-{target_year}"
+    s2_start_fallback = _to_iso_date(s2_start_default, f"{target_year}-07-27")
+
+    resolved_cutoff_dmY = cutoff.strip() or (s1_end_fallback if periodo_id == 1 else today_dmY)
     end_iso = _to_iso_date(resolved_cutoff_dmY, today_iso)
-    year = end_iso[:4]
-    default_start_iso = f"{year}-07-27" if periodo_id == 2 else f"{year}-03-04"
+    default_start_iso = s2_start_fallback if periodo_id == 2 else s1_start_fallback
     start_iso = _to_iso_date(start_date, default_start_iso)
+
+    if start_iso > end_iso:
+        return {
+            "status": "INVALID_DATE_RANGE",
+            "message": f"El rango de fechas es inválido: inicio ({start_iso}) posterior al corte ({end_iso}).",
+        }
 
     session = requests.Session()
     for ck in info["cookies"]:
@@ -352,14 +451,14 @@ def sync_jefatura_fast_cdp(
 
     sync_dir = os.path.join(data_dir, "cdp_latest_exports")
     os.makedirs(sync_dir, exist_ok=True)
-    for old_f in Path(sync_dir).glob("*.xlsx"):
-        old_f.unlink(missing_ok=True)
+    staging_dir = os.path.join(data_dir, f"cdp_staging_{int(time.time() * 1000)}")
+    os.makedirs(staging_dir, exist_ok=True)
 
     calif_url = f"https://libro.lirmi.com/docs/excel-reportes-calificaciones-cursos/view?curso_id={grupo_id}"
     if periodo_id is not None:
         calif_url += f"&periodo_id={periodo_id}"
 
-    targets = [
+    all_targets = [
         ("calificaciones", "calificaciones.xlsx", calif_url),
         (
             "asistencia_cursos",
@@ -398,73 +497,120 @@ def sync_jefatura_fast_cdp(
         ),
     ]
 
-    def download_one(item: tuple[str, str, str]) -> tuple[str, str, str | None]:
+    retry_filter = set(only_sources) if only_sources else None
+    targets = [t for t in all_targets if (retry_filter is None or t[0] in retry_filter)]
+
+    def download_one(item: tuple[str, str, str]) -> tuple[str, str, str | None, str]:
         key, fname, url = item
         try:
             r = session.get(url, headers=headers, timeout=60, allow_redirects=True)
         except Exception as exc:
-            return (key, "ERR", str(exc))
+            return (key, "ERR", None, str(exc))
         if "login.lirmi.com" in r.url or b"<html" in r.content[:250].lower():
-            return (key, "AUTH_REQUIRED", None)
+            return (key, "AUTH_REQUIRED", None, "Sesión expirada o redirección a login")
         if r.status_code != 200 or len(r.content) < 500:
-            return (key, "SKIP", f"HTTP {r.status_code} ({len(r.content)} bytes)")
-        out_path = os.path.join(sync_dir, fname)
+            return (key, "SKIP", None, f"HTTP {r.status_code} ({len(r.content)} bytes)")
+        out_path = os.path.join(staging_dir, fname)
         with open(out_path, "wb") as f:
             f.write(r.content)
-        return (key, "OK", out_path)
+        return (key, "OK", out_path, fname)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        results = list(pool.map(download_one, targets))
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(download_one, targets))
 
-    downloaded: dict[str, str | None] = {k: (p if st == "OK" else None) for k, st, p in results}
-    auth_errors = [k for k, st, _ in results if st == "AUTH_REQUIRED"]
-    if auth_errors and not any(downloaded.values()):
+        downloaded: dict[str, str | None] = {}
+        source_statuses: dict[str, dict[str, str]] = {}
+        for k, st, p, msg in results:
+            downloaded[k] = p if st == "OK" else None
+            source_statuses[k] = {"status": st, "detail": msg}
+
+        # Reuse valid files from sync_dir when retrying failed sources selectively
+        if retry_filter is not None:
+            for k, fname, _ in all_targets:
+                if k not in retry_filter:
+                    existing = os.path.join(sync_dir, fname)
+                    if os.path.isfile(existing):
+                        downloaded[k] = existing
+                        source_statuses[k] = {"status": "CACHED", "detail": f"Reutilizado ({fname})"}
+                    else:
+                        downloaded[k] = None
+                        source_statuses[k] = {"status": "MISSING", "detail": "Sin archivo previo"}
+
+        auth_errors = [k for k, info_st in source_statuses.items() if info_st["status"] == "AUTH_REQUIRED"]
+        if auth_errors and not any(downloaded.values()):
+            return {
+                "status": "AUTH_REQUIRED",
+                "source_statuses": source_statuses,
+                "message": "La sesión de Lirmi expiró. Inicia sesión manualmente en Chrome Lirmi y vuelve a sincronizar.",
+            }
+
+        if not downloaded.get("calificaciones") and not downloaded.get("asistencia_estudiantes"):
+            return {
+                "status": "NO_DATA",
+                "source_statuses": source_statuses,
+                "message": f"No se pudieron descargar los reportes base de Lirmi para {resolved_course}. Tu corte vigente anterior no fue modificado.",
+            }
+
+        # Promote staged downloads atomically only after minimum data is confirmed
+        if retry_filter is None:
+            for old_f in Path(sync_dir).glob("*.xlsx"):
+                old_f.unlink(missing_ok=True)
+        for k, fname, _ in targets:
+            staged_p = downloaded.get(k)
+            if staged_p and os.path.isfile(staged_p):
+                dest_p = os.path.join(sync_dir, fname)
+                shutil.copy2(staged_p, dest_p)
+                downloaded[k] = dest_p
+
+        bundle = lirmi_exports.build_jefatura_bundle(
+            course=resolved_course,
+            period=resolved_period,
+            start_date=f"{start_iso[8:10]}-{start_iso[5:7]}-{start_iso[0:4]}",
+            cutoff=resolved_cutoff_dmY,
+            calificaciones_path=downloaded.get("calificaciones"),
+            asistencia_cursos_path=downloaded.get("asistencia_cursos"),
+            asistencia_estudiantes_path=downloaded.get("asistencia_estudiantes"),
+            detalle_inasistencias_path=downloaded.get("detalle_inasistencias"),
+            registros_cursos_path=downloaded.get("registros_cursos"),
+            atrasos_cursos_path=downloaded.get("atrasos_cursos"),
+            atrasos_estudiantes_path=downloaded.get("atrasos_estudiantes"),
+            riesgo_repitencia_path=downloaded.get("riesgo_repitencia"),
+        )
+
+        failed_sources = [k for k, v in source_statuses.items() if v["status"] not in ("OK", "CACHED")]
+        is_partial = bool(failed_sources)
+        if failed_sources:
+            bundle["warnings"].append(
+                f"Sincronización parcial: fallaron o se omitieron fuentes ({', '.join(failed_sources)}). Puedes reintentarlas."
+            )
+
+        elapsed = round(time.perf_counter() - t0, 2)
         return {
-            "status": "AUTH_REQUIRED",
-            "message": "La sesión de Lirmi expiró. Inicia sesión manualmente en Chrome Lirmi y vuelve a sincronizar.",
+            "status": "OK",
+            "elapsed_s": elapsed,
+            "course": resolved_course,
+            "grupo_id": grupo_id,
+            "institucion_id": inst_id,
+            "cursos_detected": detected_cursos,
+            "start_iso": start_iso,
+            "end_iso": end_iso,
+            "is_partial": is_partial,
+            "failed_sources": failed_sources,
+            "source_statuses": source_statuses,
+            "report": bundle["report"],
+            "details": bundle["details"],
+            "sources_detected": {
+                "folder": sync_dir,
+                "files_scanned": sum(1 for v in downloaded.values() if v),
+                "grades_file": os.path.basename(downloaded["calificaciones"]) if downloaded.get("calificaciones") else None,
+                "attendance_file": os.path.basename(downloaded["asistencia_estudiantes"] or downloaded["asistencia_cursos"]) if (downloaded.get("asistencia_estudiantes") or downloaded.get("asistencia_cursos")) else None,
+                "absences_file": os.path.basename(downloaded["detalle_inasistencias"]) if downloaded.get("detalle_inasistencias") else None,
+                "annotations_file": os.path.basename(downloaded["registros_cursos"]) if downloaded.get("registros_cursos") else None,
+                "tardies_file": os.path.basename(downloaded["atrasos_estudiantes"] or downloaded["atrasos_cursos"]) if (downloaded.get("atrasos_estudiantes") or downloaded.get("atrasos_cursos")) else None,
+                "risk_file": os.path.basename(downloaded["riesgo_repitencia"]) if downloaded.get("riesgo_repitencia") else None,
+            },
+            "warnings": bundle["warnings"],
         }
-
-    if not downloaded.get("calificaciones") and not downloaded.get("asistencia_estudiantes"):
-        return {
-            "status": "NO_DATA",
-            "message": f"No se pudieron descargar los reportes de Lirmi para {resolved_course}. Verifica que la sesión esté activa.",
-        }
-
-    bundle = lirmi_exports.build_jefatura_bundle(
-        course=resolved_course,
-        period=period,
-        start_date=f"{start_iso[8:10]}-{start_iso[5:7]}-{start_iso[0:4]}",
-        cutoff=resolved_cutoff_dmY,
-        calificaciones_path=downloaded.get("calificaciones"),
-        asistencia_cursos_path=downloaded.get("asistencia_cursos"),
-        asistencia_estudiantes_path=downloaded.get("asistencia_estudiantes"),
-        detalle_inasistencias_path=downloaded.get("detalle_inasistencias"),
-        registros_cursos_path=downloaded.get("registros_cursos"),
-        atrasos_cursos_path=downloaded.get("atrasos_cursos"),
-        atrasos_estudiantes_path=downloaded.get("atrasos_estudiantes"),
-        riesgo_repitencia_path=downloaded.get("riesgo_repitencia"),
-    )
-
-    elapsed = round(time.perf_counter() - t0, 2)
-    return {
-        "status": "OK",
-        "elapsed_s": elapsed,
-        "course": resolved_course,
-        "grupo_id": grupo_id,
-        "institucion_id": inst_id,
-        "start_iso": start_iso,
-        "end_iso": end_iso,
-        "report": bundle["report"],
-        "details": bundle["details"],
-        "sources_detected": {
-            "folder": sync_dir,
-            "files_scanned": sum(1 for v in downloaded.values() if v),
-            "grades_file": os.path.basename(downloaded["calificaciones"]) if downloaded.get("calificaciones") else None,
-            "attendance_file": os.path.basename(downloaded["asistencia_estudiantes"] or downloaded["asistencia_cursos"]) if (downloaded.get("asistencia_estudiantes") or downloaded.get("asistencia_cursos")) else None,
-            "absences_file": os.path.basename(downloaded["detalle_inasistencias"]) if downloaded.get("detalle_inasistencias") else None,
-            "annotations_file": os.path.basename(downloaded["registros_cursos"]) if downloaded.get("registros_cursos") else None,
-            "tardies_file": os.path.basename(downloaded["atrasos_estudiantes"] or downloaded["atrasos_cursos"]) if (downloaded.get("atrasos_estudiantes") or downloaded.get("atrasos_cursos")) else None,
-            "risk_file": os.path.basename(downloaded["riesgo_repitencia"]) if downloaded.get("riesgo_repitencia") else None,
-        },
-        "warnings": bundle["warnings"],
-    }
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)

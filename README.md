@@ -19,3 +19,18 @@ Plugin independiente y aplicación de escritorio Windows (`.vbs` sin pantalla ne
 ## Instalación en Windows (.exe)
 
 Puedes descargar el instalador `CentroJefatura-Setup-v*.exe` desde [GitHub Releases](https://github.com/Chyszer1/centro-jefatura/releases). Incluye Python, dependencias y Node.js embebido para sincronizar desde Lirmi y generar las presentaciones `.pptx` sin requerir Antigravity ni instalaciones previas.
+
+## Desarrollo y compilación de la interfaz
+
+- La interfaz distribuida [`ui/app.html`](ui/app.html) se compila desde [`ui/src/template.html`](ui/src/template.html) y [`ui/src/app.ts`](ui/src/app.ts) ejecutando:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\build_ui.ps1
+```
+
+- Para ejecutar la suite de pruebas unitarias (solo datos sintéticos):
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
