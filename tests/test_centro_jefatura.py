@@ -20,6 +20,7 @@ import app_paths  # noqa: E402
 import local_web_server  # noqa: E402
 import app_server  # noqa: E402
 import lirmi_exports  # noqa: E402
+import updater  # noqa: E402
 import version  # noqa: E402
 
 
@@ -50,6 +51,49 @@ class TestCentroJefatura(unittest.TestCase):
     def test_infer_working_days(self) -> None:
         dt = lirmi_exports._infer_working_days([(88, 11), (96, 4), (66, 32), (81, 18), (78, 21)])
         self.assertEqual(dt, 94)
+
+    def test_updater_semver_and_sha256(self) -> None:
+        self.assertTrue(updater.parse_semver("v1.0.2") > updater.parse_semver("1.0.1"))
+        self.assertFalse(updater.parse_semver("1.0.1") > updater.parse_semver("1.0.1"))
+        digest = "a" * 64
+        parsed = updater._parse_sha256_text(f"{digest}  centro-jefatura-win64-app-v1.0.2.zip\n", "centro-jefatura-win64-app-v1.0.2.zip")
+        self.assertEqual(parsed, digest)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "release.json"
+            sha_file = Path(tmp) / "SHA256SUMS.txt"
+            sha_file.write_text(f"{digest}  centro-jefatura-win64-app-v9.9.9.zip\n", encoding="utf-8")
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "tag_name": "v9.9.9",
+                        "html_url": "https://github.com/Chyszer1/centro-jefatura/releases/tag/v9.9.9",
+                        "assets": [
+                            {
+                                "name": "centro-jefatura-win64-app-v9.9.9.zip",
+                                "browser_download_url": "https://github.com/Chyszer1/centro-jefatura/releases/download/v9.9.9/centro-jefatura-win64-app-v9.9.9.zip",
+                            },
+                            {
+                                "name": "SHA256SUMS.txt",
+                                "browser_download_url": sha_file.as_uri(),
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            old_env = os.environ.get("CENTRO_JEFATURA_UPDATE_MANIFEST_URL")
+            try:
+                os.environ["CENTRO_JEFATURA_UPDATE_MANIFEST_URL"] = manifest.as_uri()
+                res = updater.check_updates(tmp)
+                self.assertTrue(res["update_available"])
+                self.assertEqual(res["latest_version"], "9.9.9")
+                self.assertEqual(res["sha256"], digest)
+            finally:
+                if old_env is None:
+                    os.environ.pop("CENTRO_JEFATURA_UPDATE_MANIFEST_URL", None)
+                else:
+                    os.environ["CENTRO_JEFATURA_UPDATE_MANIFEST_URL"] = old_env
 
     def test_standalone_server_endpoints(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

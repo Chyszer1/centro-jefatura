@@ -176,6 +176,27 @@ interface GeneratedFile {
   audience?: string;
 }
 
+interface UpdateCheckResult {
+  ok: boolean;
+  repo: string;
+  current_version: string;
+  latest_version: string;
+  tag_name?: string;
+  update_available: boolean;
+  release_notes?: string;
+  published_at?: string;
+  html_url?: string;
+  asset_name?: string;
+  asset_url?: string;
+  exe_url?: string;
+  sha256?: string;
+  self_update_supported?: boolean;
+  has_rollback?: boolean;
+  rollback_version?: string;
+  last_update_status?: { ok?: boolean; action?: string; version?: string; error?: string } | null;
+  message?: string;
+}
+
 interface DashboardPayload {
   has_data: boolean;
   is_demo: boolean;
@@ -192,6 +213,12 @@ interface DashboardPayload {
   target_dir?: string;
   sync_status?: string;
   sync_message?: string;
+  app_version?: string;
+  github_repo?: string;
+  self_update_supported?: boolean;
+  has_rollback?: boolean;
+  rollback_version?: string;
+  last_update_status?: { ok?: boolean; action?: string; version?: string; error?: string } | null;
 }
 
 type TabKey =
@@ -229,7 +256,7 @@ const state: {
   draft: ReportData | null;
   dirty: boolean;
   tab: TabKey;
-  openPopover: "sync" | "load" | "files" | null;
+  openPopover: "sync" | "load" | "files" | "update" | null;
   outDirDraft: string;
   syncFolderDraft: string;
   syncCourse: string;
@@ -251,6 +278,7 @@ const state: {
   caps: Record<string, unknown>;
   darkMode: boolean;
   jsonPasteDraft: string;
+  updateInfo: UpdateCheckResult | null;
 } = {
   dash: null,
   draft: null,
@@ -278,6 +306,7 @@ const state: {
   caps: {},
   darkMode: false,
   jsonPasteDraft: "",
+  updateInfo: null,
 };
 
 const app = new App({ name: "Centro Jefatura CSM", version: "2.1.0" }, {});
@@ -404,6 +433,45 @@ async function handleLaunchChromeLirmi(): Promise<void> {
     setToast(res.message || "Chrome Lirmi abierto.", res.status === "NO_BROWSER" ? "error" : "info");
   }
   render();
+}
+
+async function handleCheckUpdates(): Promise<void> {
+  const res = await callServer<UpdateCheckResult>("check_app_updates", {});
+  if (res) {
+    state.updateInfo = res;
+    setToast(res.message || "Verificación completada.", res.update_available ? "ok" : "info");
+  }
+  render();
+}
+
+async function handleApplyUpdate(): Promise<void> {
+  const res = await callServer<{ ok?: boolean; restarting?: boolean; message?: string; html_url?: string; exe_url?: string }>("apply_app_update", {});
+  if (!res) {
+    render();
+    return;
+  }
+  setToast(res.message || "Actualizando...", res.ok ? "ok" : "info");
+  render();
+  if (res.restarting) {
+    window.setTimeout(() => {
+      window.location.reload();
+    }, 3500);
+  }
+}
+
+async function handleRollbackUpdate(): Promise<void> {
+  const res = await callServer<{ ok?: boolean; restarting?: boolean; message?: string }>("rollback_app_update", {});
+  if (!res) {
+    render();
+    return;
+  }
+  setToast(res.message || "Restaurando versión anterior...", res.ok ? "ok" : "info");
+  render();
+  if (res.restarting) {
+    window.setTimeout(() => {
+      window.location.reload();
+    }, 3500);
+  }
 }
 
 async function handleFastSyncCdp(): Promise<void> {
@@ -1715,6 +1783,56 @@ function render(): void {
         </div>`
       : "";
 
+  const upd = state.updateInfo;
+  const curVer = dash?.app_version || "1.0.1";
+  const repoSlug = upd?.repo || dash?.github_repo || "Chyszer1/centro-jefatura";
+  const lastSt = upd?.last_update_status || dash?.last_update_status;
+  const hasRb = upd?.has_rollback ?? dash?.has_rollback;
+  const rbVer = upd?.rollback_version || dash?.rollback_version || "";
+  const canSelf = upd?.self_update_supported ?? dash?.self_update_supported;
+
+  const updatePopover =
+    state.openPopover === "update"
+      ? `<div id="updatePopover" class="fp-popover fp-popover-wide" role="dialog" aria-label="Actualizaciones de Centro Jefatura">
+          <div class="fp-popover-title">Actualizaciones · v${esc(curVer)}</div>
+          <div class="fp-sub">Repositorio: <code>${esc(repoSlug)}</code></div>
+          ${
+            lastSt
+              ? `<div class="fp-sub">${lastSt.ok ? "Última actualización correcta" : "Último intento fallido"} (${esc(lastSt.action || "update")} → v${esc(lastSt.version || "")}${lastSt.error ? ` · ${esc(lastSt.error)}` : ""})</div>`
+              : ""
+          }
+          ${
+            upd
+              ? `<div class="fp-rec-card" style="padding:9px 11px">
+                  <div class="fp-rec-head">
+                    <strong>${upd.update_available ? `Disponible: v${esc(upd.latest_version)}` : `Al día (v${esc(upd.current_version)})`}</strong>
+                    ${upd.update_available ? `<span class="fp-badge fp-badge-pos">Nueva</span>` : `<span class="fp-badge fp-badge-obs">Actual</span>`}
+                  </div>
+                  ${upd.release_notes ? `<div class="fp-rec-text" style="max-height:110px;overflow:auto">${esc(upd.release_notes)}</div>` : ""}
+                </div>`
+              : `<div class="fp-sub">Consulta GitHub Releases para verificar si hay una versión más reciente.</div>`
+          }
+          <div class="fp-popover-actions-col">
+            <button type="button" id="btnCheckUpdates" class="fp-btn fp-btn-primary" style="width:100%" ${state.busy ? "disabled" : ""}>${ICONS.refresh} Buscar actualizaciones</button>
+            ${
+              upd?.update_available && canSelf
+                ? `<button type="button" id="btnApplyUpdate" class="fp-btn" style="width:100%;border-color:var(--fp-success);color:var(--fp-success)" ${state.busy ? "disabled" : ""}>Actualizar ahora (v${esc(upd.latest_version)})</button>`
+                : ""
+            }
+            ${
+              upd?.exe_url || upd?.html_url
+                ? `<button type="button" id="btnOpenReleaseUrl" class="fp-btn" style="width:100%" data-release-url="${esc(upd.exe_url || upd.html_url || "")}">${ICONS.external} ${upd.exe_url ? "Descargar instalador .exe" : "Abrir GitHub Releases"}</button>`
+                : `<button type="button" id="btnOpenReleaseUrl" class="fp-btn" style="width:100%" data-release-url="${esc(`https://github.com/${repoSlug}/releases`)}">${ICONS.external} Abrir GitHub Releases</button>`
+            }
+            ${
+              hasRb && canSelf
+                ? `<button type="button" id="btnRollbackUpdate" class="fp-btn fp-btn-ghost" style="width:100%" ${state.busy ? "disabled" : ""}>Restaurar versión anterior (v${esc(rbVer)})</button>`
+                : ""
+            }
+          </div>
+        </div>`
+      : "";
+
   let mainHtml = "";
   if (!dash) {
     mainHtml = `<section class="fp-panel fp-muted">Conectando con Centro Jefatura CSM...</section>`;
@@ -1763,6 +1881,10 @@ function render(): void {
             ${filesPopover}
           </div>
           <button type="button" id="btnTopGenerate" class="fp-btn" ${!rep || state.busy ? "disabled" : ""}>${ICONS.ppt} PPTX</button>
+          <div class="fp-popover-anchor">
+            <button type="button" id="btnToggleUpdate" class="fp-btn fp-btn-ghost" title="Buscar actualizaciones">v${esc(curVer)}${upd?.update_available ? " ●" : ""}</button>
+            ${updatePopover}
+          </div>
           <button type="button" id="btnThemeToggle" class="fp-btn fp-btn-ghost" title="Cambiar tema claro/oscuro">${ICONS.sun}</button>
         </div>
       </header>
@@ -1842,6 +1964,23 @@ function bindEvents(): void {
     e.stopPropagation();
     state.openPopover = state.openPopover === "files" ? null : "files";
     render();
+  });
+  document.getElementById("btnToggleUpdate")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.openPopover = state.openPopover === "update" ? null : "update";
+    render();
+  });
+  document.getElementById("btnCheckUpdates")?.addEventListener("click", () => void handleCheckUpdates());
+  document.getElementById("btnApplyUpdate")?.addEventListener("click", () => void handleApplyUpdate());
+  document.getElementById("btnRollbackUpdate")?.addEventListener("click", () => void handleRollbackUpdate());
+  document.getElementById("btnOpenReleaseUrl")?.addEventListener("click", async (e) => {
+    const url = (e.currentTarget as HTMLElement).dataset.releaseUrl || "";
+    if (!url) return;
+    try {
+      await app.openLink({ url });
+    } catch {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
   });
   document.getElementById("btnThemeToggle")?.addEventListener("click", () => {
     applyTheme(state.darkMode ? "light" : "dark");
@@ -2096,6 +2235,7 @@ document.addEventListener("click", (e) => {
     sync: ["syncPopover", "btnSyncPrimary", "btnSyncMenu"],
     load: ["loadPopover", "btnToggleLoad"],
     files: ["filesPopover", "btnToggleFiles"],
+    update: ["updatePopover", "btnToggleUpdate"],
   };
   const ids = map[state.openPopover];
   const pop = document.getElementById(ids[0]);

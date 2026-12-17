@@ -29,6 +29,7 @@ hiddenimports = [
     "jefatura_cdp_sync",
     "lirmi_exports",
     "local_web_server",
+    "updater",
     "version",
     "xlrd",
     "openpyxl",

@@ -53,6 +53,13 @@ def get_default_data_dir() -> Path:
     return Path.home() / ".gemini" / "antigravity" / "plugin_data" / "lirmi-jefatura-ppt"
 
 
+def get_backups_dir(data_dir: Path | str | None = None) -> Path:
+    base = Path(data_dir) if data_dir else get_default_data_dir()
+    d = base / "backups"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def find_node() -> str | None:
     bundle = get_bundle_dir()
     install = get_install_dir()

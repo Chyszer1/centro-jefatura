@@ -25,6 +25,7 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 import app_paths  # noqa: E402
+import version  # noqa: E402
 
 PLUGIN_ROOT = app_paths.get_bundle_dir()
 DEFAULT_DATA_DIR = app_paths.get_default_data_dir()
@@ -118,6 +119,9 @@ TOOL_REGISTRY = {
         "load_demo_sample",
         "clear_jefatura_data",
         "generate_jefatura_ppts",
+        "check_app_updates",
+        "apply_app_update",
+        "rollback_app_update",
     )
 }
 
@@ -352,6 +356,7 @@ class JefaturaRequestHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "app": APP_NAME,
+                    "version": version.APP_VERSION,
                     "pid": self.server.app_state["pid"],
                     "port": self.server.app_state["port"],
                     "data_dir": str(DATA_DIR),
@@ -470,6 +475,8 @@ def main(argv: list[str] | None = None) -> int:
 
     def _stop(*_args: Any) -> None:
         threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    app_server._SHUTDOWN_CALLBACK = _stop
 
     for sig_name in ("SIGINT", "SIGTERM"):
         sig = getattr(signal, sig_name, None)

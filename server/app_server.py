@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unicodedata
 from typing import Any
 
@@ -21,6 +22,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import app_paths
 import jefatura_cdp_sync
 import lirmi_exports
+import updater
+import version
 
 PLUGIN_ROOT = str(app_paths.get_bundle_dir())
 UI_HTML_PATH = os.path.join(PLUGIN_ROOT, "ui", "app.html")
@@ -38,6 +41,16 @@ DETAILS_FILE = os.path.join(DATA_DIR, "current_details.json")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 DEFAULT_OUT_DIR = os.path.join(os.path.expanduser("~"), "Documents", "Jefatura_Colegio_Santa_Maria")
 DEFAULT_SYNC_FOLDER = os.path.join(os.path.expanduser("~"), "Downloads")
+
+_SHUTDOWN_CALLBACK = None
+
+
+def _schedule_shutdown() -> None:
+    if callable(_SHUTDOWN_CALLBACK):
+        t = threading.Timer(0.5, _SHUTDOWN_CALLBACK)
+        t.daemon = True
+        t.start()
+
 
 mcp = FastMCP("lirmi-jefatura-ppt-centro")
 
@@ -289,11 +302,18 @@ def _dashboard_payload(out_dir: str = "") -> dict[str, Any]:
     resolved_out = out_dir.strip() if out_dir and out_dir.strip() else settings.get("out_dir", DEFAULT_OUT_DIR)
     sync_folder = settings.get("sync_folder", DEFAULT_SYNC_FOLDER)
     state = _load_state()
+    rb = updater._latest_rollback_backup(DATA_DIR)
     base = {
         "out_dir": resolved_out,
         "sync_folder": sync_folder,
         "courses_catalog": lirmi_exports.SANTA_MARIA_2026_COURSES,
         "existing_files": _list_pptx_files(resolved_out),
+        "app_version": version.APP_VERSION,
+        "github_repo": updater._resolve_repo(DATA_DIR),
+        "self_update_supported": updater.can_self_update(),
+        "has_rollback": bool(rb),
+        "rollback_version": rb["version"] if rb else "",
+        "last_update_status": updater.get_last_update_status(DATA_DIR),
     }
     if state is None:
         return {
@@ -647,6 +667,24 @@ def generate_jefatura_ppts(out_dir: str = "", create_subfolder: bool = True) -> 
         ],
         structuredContent=dash,
     )
+
+
+@mcp.tool(name="check_app_updates", title="Buscar actualizaciones en GitHub Releases", meta={"ui": {"visibility": ["app"]}})
+def check_app_updates() -> CallToolResult:
+    res = updater.check_updates(DATA_DIR)
+    return CallToolResult(content=[TextContent(type="text", text=res.get("message", "OK"))], structuredContent=res)
+
+
+@mcp.tool(name="apply_app_update", title="Descargar y aplicar actualización", meta={"ui": {"visibility": ["app"]}})
+def apply_app_update() -> CallToolResult:
+    res = updater.apply_update(DATA_DIR, shutdown_cb=_schedule_shutdown)
+    return CallToolResult(content=[TextContent(type="text", text=res.get("message", "OK"))], structuredContent=res)
+
+
+@mcp.tool(name="rollback_app_update", title="Volver a la versión anterior", meta={"ui": {"visibility": ["app"]}})
+def rollback_app_update() -> CallToolResult:
+    res = updater.rollback_update(DATA_DIR, shutdown_cb=_schedule_shutdown)
+    return CallToolResult(content=[TextContent(type="text", text=res.get("message", "OK"))], structuredContent=res)
 
 
 if __name__ == "__main__":
