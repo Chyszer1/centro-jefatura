@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+
+# Local runtime, CDP profiles & student datasets (never push real student data)
+server/data/
+chrome_lirmi_profile/
+*.db
+*.sqlite*
+*.log
+*.xlsx
+*.xls
+*.csv
+*.pdf
+*.pptx
+
+# Node / OS
+node_modules/
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,13 @@
+{
+  "name": "lirmi-jefatura-ppt",
+  "displayName": "Centro Jefatura · Colegio Santa María",
+  "description": "App VBS y panel MCP estilo Centro Lirmi para jefatura (notas, asistencia, anotaciones por estudiante, atrasos y riesgo de repitencia) con generador de presentaciones editables (Equipo Interno y Apoderados).",
+  "version": "2.0.0",
+  "author": "Fernando",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Abre el Centro de Jefatura del Colegio Santa María",
+    "Sincroniza rápido mi jefatura desde Chrome Lirmi",
+    "Genera las presentaciones editables de jefatura (equipo interno y apoderados)"
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "jefatura": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--with",
+        "fastmcp",
+        "--with",
+        "xlrd",
+        "--with",
+        "openpyxl",
+        "--with",
+        "requests",
+        "--with",
+        "websockets",
+        "python",
+        "${PLUGIN_ROOT}/server/app_server.py",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

@@ -1,0 +1,1863 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from "@modelcontextprotocol/ext-apps";
+
+interface StudentRow {
+  name: string;
+  grade: number | null;
+  attendance: number | null;
+}
+
+interface ReportData {
+  course: string;
+  period: string;
+  cutoff: string;
+  classGrade: number | null;
+  classAttendance: number | null;
+  positive: number | null;
+  negative: number | null;
+  students: StudentRow[];
+}
+
+interface RankingRow {
+  rank: number;
+  name: string;
+  value: number;
+}
+
+interface StatsData {
+  total_students: number;
+  with_grade: number;
+  with_attendance: number;
+  top_grade: RankingRow[];
+  top_attendance: RankingRow[];
+  grade_ties_past_10: number;
+  attendance_ties_past_10: number;
+  slides_count: number;
+}
+
+interface StudentDetail {
+  n_lista: number | null;
+  name: string;
+  grade: number | null;
+  attendance: number | null;
+  attendance_status: string;
+  subjects: Record<string, number | string | null>;
+  positive: number;
+  negative: number;
+  observations: number;
+  interviews: number;
+  annotations_total: number;
+  tardies: number;
+  tardies_justified: number;
+  tardies_time: string;
+  risk_alert: string;
+  risk_insufficient: string;
+}
+
+interface AnnotationRecord {
+  student: string;
+  date: string;
+  subject: string;
+  type: string;
+  kind: "positive" | "negative" | "observations" | "interviews" | string;
+  motivo: string;
+  category: string;
+  author: string;
+  detail: string;
+  agreements: string;
+}
+
+interface RiskStudent {
+  name: string;
+  insufficient_subjects: string;
+  attendance: number | null;
+  average: number | null;
+  alert: string;
+}
+
+interface DetailsPayload {
+  start_date?: string;
+  cutoff?: string;
+  withdrawn_count?: number;
+  withdrawn_names?: string[];
+  subjects?: string[];
+  annotations_summary?: {
+    total: number | null;
+    positive: number | null;
+    negative: number | null;
+    observations: number | null;
+    interviews: number | null;
+  };
+  annotations_records?: AnnotationRecord[];
+  tardies_summary?: {
+    total_tardies: number;
+    students_tardy: string;
+    justified: string;
+    accumulated_time: string;
+    daily_avg_label: string;
+  };
+  risk_students?: RiskStudent[];
+  students_detail?: StudentDetail[];
+  warnings?: string[];
+}
+
+interface CourseCatalogItem {
+  name: string;
+  short: string;
+  grupo_id: number;
+}
+
+interface SyncMeta {
+  sources_detected?: {
+    folder: string;
+    files_scanned: number;
+    grades_file: string | null;
+    attendance_file: string | null;
+    annotations_file: string | null;
+    tardies_file?: string | null;
+    risk_file?: string | null;
+  };
+  warnings?: string[];
+  elapsed_s?: number;
+}
+
+interface GeneratedFile {
+  name: string;
+  filename?: string;
+  path: string;
+  uri: string;
+  size_kb: number;
+  modified?: string;
+  audience?: string;
+}
+
+interface DashboardPayload {
+  has_data: boolean;
+  is_demo: boolean;
+  updated_at: string;
+  source_label: string;
+  sync_meta?: SyncMeta | null;
+  report: ReportData | null;
+  stats: StatsData | null;
+  details?: DetailsPayload | null;
+  out_dir: string;
+  sync_folder?: string;
+  courses_catalog?: CourseCatalogItem[];
+  existing_files: GeneratedFile[];
+  target_dir?: string;
+  sync_status?: string;
+  sync_message?: string;
+}
+
+type TabKey =
+  | "resumen"
+  | "estudiantes"
+  | "anotaciones"
+  | "atrasos"
+  | "rankings"
+  | "nomina"
+  | "salidas";
+
+const todayFormatted = (): string => {
+  const d = new Date();
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  return `${dd}-${mm}-${d.getFullYear()}`;
+};
+
+const defaultStartForPeriod = (period: string, cutoff: string): string => {
+  const m = cutoff.match(/(\d{4})/);
+  const yr = m ? m[1] : String(new Date().getFullYear());
+  return period.toLowerCase().includes("primer") ? `04-03-${yr}` : `27-07-${yr}`;
+};
+
+const state: {
+  dash: DashboardPayload | null;
+  draft: ReportData | null;
+  dirty: boolean;
+  tab: TabKey;
+  openPopover: "sync" | "load" | "files" | null;
+  outDirDraft: string;
+  syncFolderDraft: string;
+  syncCourse: string;
+  syncPeriod: string;
+  syncStartDate: string;
+  syncCutoff: string;
+  search: string;
+  detailSearch: string;
+  detailFilter: "all" | "risk" | "neg" | "tardy";
+  selectedStudentName: string;
+  annSearch: string;
+  annKindFilter: "all" | "positive" | "negative" | "observations" | "interviews";
+  annStudentFilter: string;
+  busy: boolean;
+  toast: string;
+  toastTone: "info" | "ok" | "error";
+  caps: Record<string, unknown>;
+  darkMode: boolean;
+  jsonPasteDraft: string;
+} = {
+  dash: null,
+  draft: null,
+  dirty: false,
+  tab: "resumen",
+  openPopover: null,
+  outDirDraft: "",
+  syncFolderDraft: "",
+  syncCourse: "6° Básico A",
+  syncPeriod: "Segundo semestre 2026",
+  syncStartDate: "27-07-2026",
+  syncCutoff: todayFormatted(),
+  search: "",
+  detailSearch: "",
+  detailFilter: "all",
+  selectedStudentName: "",
+  annSearch: "",
+  annKindFilter: "all",
+  annStudentFilter: "",
+  busy: false,
+  toast: "",
+  toastTone: "info",
+  caps: {},
+  darkMode: false,
+  jsonPasteDraft: "",
+};
+
+const app = new App({ name: "Centro Jefatura CSM", version: "2.0.0" }, {});
+
+const ICONS = {
+  refresh: `<svg class="fp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`,
+  chevron: `<svg class="fp-ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`,
+  external: `<svg class="fp-ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>`,
+  upload: `<svg class="fp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`,
+  ppt: `<svg class="fp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 18v3"/><path d="M8 10h3a2 2 0 0 1 0 4H8z"/></svg>`,
+  folder: `<svg class="fp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`,
+  sparkles: `<svg class="fp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/></svg>`,
+  trash: `<svg class="fp-ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>`,
+  sun: `<svg class="fp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`,
+  globe: `<svg class="fp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>`,
+};
+
+const SHIELD_SVG = `<svg class="fp-mark" viewBox="0 0 128 128" aria-hidden="true">
+  <path d="M22 18 H106 V68 C106 95 64 112 64 112 C64 112 22 95 22 68 Z" fill="#202060" stroke="#E0C020" stroke-width="6" stroke-linejoin="round"/>
+  <path d="M32 28 H96 V66 C96 87 64 101 64 101 C64 101 32 87 32 66 Z" fill="#FCFAF5"/>
+  <path d="M64 28 V101" stroke="#E0C020" stroke-width="4"/>
+  <path d="M32 58 H96" stroke="#E0C020" stroke-width="4"/>
+  <path d="M48 39 L51 45 L58 46 L53 50 L54 57 L48 53 L42 57 L43 50 L38 46 L45 45 Z" fill="#202060"/>
+  <rect x="70" y="38" width="16" height="4.5" rx="2" fill="#202060"/>
+  <rect x="70" y="46" width="12" height="4.5" rx="2" fill="#E0C020"/>
+  <path d="M40 72 H58 V77 H40 Z M40 81 H54 V86 H40 Z" fill="#202060"/>
+  <path d="M70 72 H88 V77 H70 Z M74 81 H88 V86 H74 Z" fill="#202060"/>
+</svg>`;
+
+function esc(v: unknown): string {
+  return String(v ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function fmtNum(v: number | null | undefined, maxDecimals = 2): string {
+  if (v === null || v === undefined || Number.isNaN(v)) return "Sin dato";
+  const clean = Number(v.toFixed(maxDecimals));
+  return new Intl.NumberFormat("es-CL", { maximumFractionDigits: maxDecimals }).format(clean);
+}
+
+function cloneReport(r: ReportData | null): ReportData | null {
+  return r ? JSON.parse(JSON.stringify(r)) : null;
+}
+
+function setToast(msg: string, tone: "info" | "ok" | "error" = "info"): void {
+  state.toast = msg;
+  state.toastTone = tone;
+}
+
+function applyTheme(theme?: string): void {
+  const mode = theme === "dark" ? "dark" : "light";
+  state.darkMode = mode === "dark";
+  document.documentElement.setAttribute("data-theme", mode);
+  if (theme === "light" || theme === "dark") {
+    applyDocumentTheme(theme);
+  }
+}
+
+async function callServer<T = DashboardPayload>(
+  name: string,
+  args: Record<string, unknown> = {}
+): Promise<T | null> {
+  state.busy = true;
+  render();
+  try {
+    const res = await app.callServerTool({ name, arguments: args });
+    if (res.isError) {
+      const txt = res.content?.find((c) => c.type === "text")?.text || "Error en servidor";
+      setToast(txt, "error");
+      return null;
+    }
+    return (res.structuredContent as T) || null;
+  } catch (err) {
+    setToast(err instanceof Error ? err.message : String(err), "error");
+    return null;
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+function syncDash(payload: DashboardPayload | null): void {
+  if (!payload) return;
+  state.dash = payload;
+  if (!state.dirty) {
+    state.draft = cloneReport(payload.report);
+  }
+  if (!state.outDirDraft && payload.out_dir) {
+    state.outDirDraft = payload.out_dir;
+  }
+  if (!state.syncFolderDraft && payload.sync_folder) {
+    state.syncFolderDraft = payload.sync_folder;
+  }
+  if (payload.report && !payload.is_demo) {
+    state.syncCourse = payload.report.course;
+    state.syncPeriod = payload.report.period;
+    state.syncCutoff = payload.report.cutoff;
+    if (payload.details?.start_date) {
+      state.syncStartDate = payload.details.start_date;
+    } else {
+      state.syncStartDate = defaultStartForPeriod(payload.report.period, payload.report.cutoff);
+    }
+  }
+}
+
+async function refreshDashboard(): Promise<void> {
+  const res = await callServer<DashboardPayload>("get_jefatura_dashboard", {
+    out_dir: state.outDirDraft || "",
+  });
+  if (res) {
+    state.dirty = false;
+    syncDash(res);
+  }
+  render();
+}
+
+async function handleLaunchChromeLirmi(): Promise<void> {
+  const res = await callServer<{ status?: string; message?: string }>("launch_lirmi_cdp", {});
+  if (res) {
+    setToast(res.message || "Chrome Lirmi abierto.", res.status === "NO_BROWSER" ? "error" : "info");
+  }
+  render();
+}
+
+async function handleFastSyncCdp(): Promise<void> {
+  const res = await callServer<DashboardPayload>("sync_jefatura_fast_cdp", {
+    course: state.syncCourse.trim(),
+    period: state.syncPeriod.trim(),
+    start_date: state.syncStartDate.trim(),
+    cutoff: state.syncCutoff.trim(),
+  });
+  if (!res) {
+    render();
+    return;
+  }
+  if (res.sync_status && res.sync_status !== "OK") {
+    setToast(
+      res.sync_message || "Abre Chrome Lirmi e inicia sesión antes de sincronizar.",
+      res.sync_status === "AUTH_REQUIRED" || res.sync_status === "NO_CDP" ? "info" : "error"
+    );
+    render();
+    return;
+  }
+  state.dirty = false;
+  state.openPopover = null;
+  syncDash(res);
+  const warnCount = res.sync_meta?.warnings?.length || 0;
+  setToast(
+    res.sync_message ||
+      (warnCount
+        ? `Sincronizado con ${warnCount} aviso(s).`
+        : "Sincronización rápida desde Lirmi completada."),
+    warnCount ? "info" : "ok"
+  );
+  render();
+}
+
+async function handleSyncExportsFolder(): Promise<void> {
+  const folder = state.syncFolderDraft.trim();
+  if (!folder) {
+    setToast("Indica la carpeta donde guardaste las exportaciones de Lirmi (.xls/.xlsx/.csv).", "error");
+    render();
+    return;
+  }
+  const res = await callServer<DashboardPayload>("sync_from_lirmi_exports", {
+    folder_path: folder,
+    course: state.syncCourse.trim(),
+    period: state.syncPeriod.trim(),
+    cutoff: state.syncCutoff.trim(),
+  });
+  if (res) {
+    state.dirty = false;
+    state.openPopover = null;
+    syncDash(res);
+    const warnCount = res.sync_meta?.warnings?.length || 0;
+    setToast(
+      warnCount
+        ? `Exportaciones procesadas con ${warnCount} aviso(s). Revisa Resumen/Nómina.`
+        : "Sincronización desde exportaciones Lirmi completada.",
+      warnCount ? "info" : "ok"
+    );
+  }
+  render();
+}
+
+function buildLirmiBrowserPrompt(): string {
+  const catalog = state.dash?.courses_catalog || [];
+  const matched = catalog.find((c) => c.name.toLowerCase() === state.syncCourse.trim().toLowerCase());
+  const grupoHint = matched ? ` (grupo_id ${matched.grupo_id})` : "";
+  return (
+    `Usa las skills lirmi-jefatura-ppt y lirmi-auto en modo SOLO LECTURA para sincronizar desde Lirmi los datos de mi jefatura:\n` +
+    `- Establecimiento: Colegio Santa María\n` +
+    `- Curso: ${state.syncCourse}${grupoHint}\n` +
+    `- Período: ${state.syncPeriod}\n` +
+    `- Fecha de corte: ${state.syncCutoff}\n\n` +
+    `Pasos:\n` +
+    `1. Abre https://inicio.lirmi.com/ en el subagente browser (detente si pide login para que yo inicie sesión).\n` +
+    `2. Obtén las cifras oficiales del período (solo lectura): promedio general del curso y por estudiante activo, asistencia acumulada oficial del curso y por estudiante activo, y conteos totales de anotaciones positivas y negativas.\n` +
+    `3. Carga el resultado validado en Centro Jefatura llamando a load_jefatura_json.`
+  );
+}
+
+async function handleSyncViaBrowser(): Promise<void> {
+  state.openPopover = null;
+  await sendPromptToChat(buildLirmiBrowserPrompt());
+}
+
+async function handleLoadDemo(): Promise<void> {
+  state.openPopover = null;
+  const res = await callServer<DashboardPayload>("load_demo_sample");
+  if (res) {
+    state.dirty = false;
+    syncDash(res);
+    setToast("Ejemplo ficticio cargado. Puedes explorar todas las vistas o generar PPTX de prueba.", "ok");
+  }
+  render();
+}
+
+async function handleClearData(): Promise<void> {
+  state.openPopover = null;
+  const res = await callServer<DashboardPayload>("clear_jefatura_data");
+  if (res) {
+    state.dirty = false;
+    state.draft = null;
+    state.selectedStudentName = "";
+    syncDash(res);
+    setToast("Datos temporales de sesión eliminados.", "info");
+  }
+  render();
+}
+
+async function handleSaveDraft(): Promise<void> {
+  if (!state.draft) return;
+  const res = await callServer<DashboardPayload>("save_jefatura_draft", {
+    report: state.draft,
+    out_dir: state.outDirDraft || "",
+  });
+  if (res) {
+    state.dirty = false;
+    syncDash(res);
+    setToast("Cambios guardados en sesión local.", "ok");
+  }
+  render();
+}
+
+async function handleGeneratePpts(): Promise<void> {
+  if (state.dirty && state.draft) {
+    const saved = await callServer<DashboardPayload>("save_jefatura_draft", {
+      report: state.draft,
+      out_dir: state.outDirDraft || "",
+    });
+    if (!saved) return;
+    state.dirty = false;
+    syncDash(saved);
+  }
+  const res = await callServer<DashboardPayload>("generate_jefatura_ppts", {
+    out_dir: state.outDirDraft || "",
+    create_subfolder: true,
+  });
+  if (res) {
+    syncDash(res);
+    state.tab = "salidas";
+    state.openPopover = null;
+    setToast(`PowerPoint generados en ${res.target_dir || res.out_dir}`, "ok");
+  }
+  render();
+}
+
+async function handleParseJsonText(rawText: string): Promise<void> {
+  try {
+    const parsed = JSON.parse(rawText.replace(/^\uFEFF/, ""));
+    const res = await callServer<DashboardPayload>("save_jefatura_draft", {
+      report: parsed,
+      out_dir: state.outDirDraft || "",
+    });
+    if (res) {
+      state.dirty = false;
+      state.openPopover = null;
+      state.jsonPasteDraft = "";
+      syncDash(res);
+      setToast("JSON validado y cargado en Centro Jefatura.", "ok");
+    }
+  } catch (err) {
+    setToast("JSON inválido: " + (err instanceof Error ? err.message : String(err)), "error");
+  }
+  render();
+}
+
+async function sendPromptToChat(text: string): Promise<void> {
+  if (!state.caps.message) {
+    setToast("La extracción por navegador IA está disponible desde el chat de Antigravity.", "info");
+    render();
+    return;
+  }
+  try {
+    await app.sendMessage({ role: "user", content: [{ type: "text", text }] });
+    setToast("Solicitud enviada al chat para sincronizar desde Lirmi (solo lectura).", "ok");
+  } catch (err) {
+    setToast(err instanceof Error ? err.message : String(err), "error");
+  }
+  render();
+}
+
+async function attachOutputContext(): Promise<void> {
+  const files = state.dash?.existing_files || [];
+  if (!state.caps.updateModelContext || !files.length) return;
+  try {
+    const latest = files.slice(0, 2);
+    await app.updateModelContext({
+      content: latest.map((f) => ({
+        type: "text",
+        text: `Presentación de jefatura (${f.audience || "Informe"}): ${f.path}`,
+        _meta: { "com.google.antigravity/ui": { label: f.filename || f.name } },
+      })),
+    });
+    setToast("Rutas adjuntadas al contexto del próximo mensaje.", "ok");
+  } catch (err) {
+    setToast(err instanceof Error ? err.message : String(err), "error");
+  }
+  render();
+}
+
+function renderGaugeSvg(grade: number | null): string {
+  const pct = grade === null ? 0 : Math.max(0, Math.min(1, (grade - 1) / 6));
+  const radius = 64;
+  const arcLen = Math.PI * radius;
+  const dash = (pct * arcLen).toFixed(1);
+  const color = grade === null ? "var(--fp-line)" : grade >= 5.5 ? "var(--fp-success)" : grade >= 4.0 ? "var(--fp-gold)" : "var(--fp-coral)";
+  return `
+    <svg class="fp-gauge-svg" viewBox="0 0 160 96" aria-hidden="true">
+      <path d="M 16 82 A 64 64 0 0 1 144 82" fill="none" stroke="var(--fp-surface-muted)" stroke-width="14" stroke-linecap="round"/>
+      <path d="M 16 82 A 64 64 0 0 1 144 82" fill="none" stroke="${color}" stroke-width="14" stroke-linecap="round" stroke-dasharray="${dash} ${arcLen.toFixed(1)}"/>
+      <text x="80" y="68" text-anchor="middle" class="fp-svg-hero">${esc(fmtNum(grade))}</text>
+      <text x="80" y="86" text-anchor="middle" class="fp-svg-sub">Escala 1,0 – 7,0</text>
+    </svg>`;
+}
+
+function renderCourseSelectOptions(): string {
+  const catalog = state.dash?.courses_catalog || [];
+  const hasCurrent = catalog.some((c) => c.name === state.syncCourse);
+  const opts = catalog.map(
+    (c) => `<option value="${esc(c.name)}" ${c.name === state.syncCourse ? "selected" : ""}>${esc(c.name)}</option>`
+  );
+  if (!hasCurrent && state.syncCourse) {
+    opts.unshift(`<option value="${esc(state.syncCourse)}" selected>${esc(state.syncCourse)}</option>`);
+  }
+  return opts.join("");
+}
+
+function renderKindBadge(kind: string, label?: string): string {
+  if (kind === "positive") return `<span class="fp-badge fp-badge-pos">${esc(label || "Positiva")}</span>`;
+  if (kind === "negative") return `<span class="fp-badge fp-badge-neg">${esc(label || "Negativa")}</span>`;
+  if (kind === "interviews") return `<span class="fp-badge fp-badge-ent">${esc(label || "Entrevista")}</span>`;
+  return `<span class="fp-badge fp-badge-obs">${esc(label || "Observación")}</span>`;
+}
+
+function renderOnboarding(): string {
+  const canMsg = Boolean(state.caps.message);
+  return `
+    <section class="fp-panel fp-onboard">
+      <div class="fp-onboard-head">
+        ${SHIELD_SVG}
+        <div>
+          <h2 class="fp-panel-title" style="margin-bottom:3px">Bienvenido al Centro Jefatura · Colegio Santa María</h2>
+          <p class="fp-sub" style="margin:0">Sincroniza en segundos los datos de tu curso desde Lirmi (notas, asistencia, anotaciones por estudiante, atrasos y riesgo de repitencia).</p>
+        </div>
+      </div>
+
+      <div class="fp-meta-grid">
+        <label class="fp-field">
+          <span>Curso de jefatura</span>
+          <select id="selOnboardCourse" class="fp-select">${renderCourseSelectOptions()}</select>
+        </label>
+        <label class="fp-field">
+          <span>Período</span>
+          <select id="selOnboardPeriod" class="fp-select">
+            <option value="Primer semestre 2026" ${state.syncPeriod === "Primer semestre 2026" ? "selected" : ""}>Primer semestre 2026</option>
+            <option value="Segundo semestre 2026" ${state.syncPeriod === "Segundo semestre 2026" ? "selected" : ""}>Segundo semestre 2026</option>
+          </select>
+        </label>
+        <label class="fp-field">
+          <span>Fecha inicio</span>
+          <input id="inpOnboardStart" class="fp-input" value="${esc(state.syncStartDate)}" />
+        </label>
+        <label class="fp-field">
+          <span>Fecha de corte</span>
+          <input id="inpOnboardCutoff" class="fp-input" value="${esc(state.syncCutoff)}" />
+        </label>
+      </div>
+
+      <div class="fp-onboard-grid">
+        <button type="button" id="btnOnboardChrome" class="fp-action-card" ${state.busy ? "disabled" : ""}>
+          <div class="fp-action-title">${ICONS.globe} 1. Abrir Chrome Lirmi</div>
+          <div class="fp-sub">Abre la ventana dedicada de Lirmi (solo lectura) para iniciar sesión una vez o reutilizar tu sesión abierta.</div>
+        </button>
+        <button type="button" id="btnOnboardFastSync" class="fp-action-card" ${state.busy ? "disabled" : ""}>
+          <div class="fp-action-title">${ICONS.refresh} 2. Sincronizar rápido (CDP)</div>
+          <div class="fp-sub">Descarga en paralelo notas, asistencia, anotaciones individuales, atrasos y riesgo de repitencia en segundos.</div>
+        </button>
+        ${
+          canMsg
+            ? `<button type="button" id="btnOnboardLirmi" class="fp-action-card">
+                <div class="fp-action-title">${ICONS.sparkles} Sincronizar vía Navegador IA</div>
+                <div class="fp-sub">Usa el subagente browser de Antigravity para extraer el resumen del curso en solo lectura.</div>
+              </button>`
+            : ""
+        }
+        <button type="button" id="btnOnboardFolder" class="fp-action-card">
+          <div class="fp-action-title">${ICONS.folder} Reprocesar carpeta de exportaciones</div>
+          <div class="fp-sub">Lee archivos .xls / .xlsx / .csv descargados manualmente desde Lirmi.</div>
+        </button>
+        <label class="fp-action-card" for="inpOnboardFile">
+          <div class="fp-action-title">${ICONS.upload} Cargar archivo JSON conciliado</div>
+          <div class="fp-sub">Selecciona un JSON local ya validado sin subir datos a la nube.</div>
+          <input id="inpOnboardFile" type="file" accept=".json,application/json" style="display:none" />
+        </label>
+        <button type="button" id="btnOnboardDemo" class="fp-action-card">
+          <div class="fp-action-title">${ICONS.sparkles} Probar con ejemplo ficticio</div>
+          <div class="fp-sub">Carga 13 estudiantes ficticios (con empate en el 10° lugar) para explorar el diseño.</div>
+        </button>
+      </div>
+    </section>
+  `;
+}
+
+function renderSummaryStrip(rep: ReportData, st: StatsData, details: DetailsPayload | null | undefined): string {
+  const pos = rep.positive ?? 0;
+  const neg = rep.negative ?? 0;
+  const anotLabel = rep.positive === null && rep.negative === null ? "Sin dato" : `+${fmtNum(rep.positive, 0)} / -${fmtNum(rep.negative, 0)}`;
+  const tardies = details?.tardies_summary;
+  const riskCount = details?.risk_students?.length ?? null;
+  const withdrawn = details?.withdrawn_count ?? 0;
+
+  return `
+    <section class="fp-summary-strip" aria-label="Indicadores principales del curso">
+      <div class="fp-stat-hero">
+        <div class="fp-stat-lbl">Promedio general oficial</div>
+        <div class="fp-stat-hero-row">
+          <span class="fp-stat-hero-val">${esc(fmtNum(rep.classGrade))}</span>
+          <span class="fp-pill fp-pill-navy">${esc(rep.course)}</span>
+          ${state.dash?.is_demo ? `<span class="fp-pill fp-pill-gold">Demo ficticio</span>` : ""}
+        </div>
+        <div class="fp-stat-sub">${esc(rep.period)} · ${details?.start_date ? `Desde ${esc(details.start_date)} · ` : ""}Corte ${esc(rep.cutoff)}</div>
+      </div>
+      <div class="fp-stat-rail-4">
+        <button type="button" class="fp-stat-cell fp-stat-btn" data-go-tab="resumen">
+          <span class="fp-stat-lbl">Asistencia oficial</span>
+          <span class="fp-stat-val">${rep.classAttendance === null ? "Sin dato" : esc(fmtNum(rep.classAttendance)) + " %"}</span>
+          <span class="fp-stat-sub">${st.with_attendance}/${st.total_students} con registro</span>
+        </button>
+        <button type="button" class="fp-stat-cell fp-stat-btn" data-go-tab="anotaciones">
+          <span class="fp-stat-lbl">Anotaciones</span>
+          <span class="fp-stat-val">${esc(anotLabel)}</span>
+          <span class="fp-stat-sub">${
+            details?.annotations_summary
+              ? `${details.annotations_summary.observations ?? 0} obs · ${details.annotations_summary.interviews ?? 0} entr`
+              : `${pos + neg} registradas`
+          }</span>
+        </button>
+        <button type="button" class="fp-stat-cell fp-stat-btn" data-go-tab="atrasos">
+          <span class="fp-stat-lbl">Atrasos</span>
+          <span class="fp-stat-val">${tardies ? esc(fmtNum(tardies.total_tardies, 0)) : "—"}</span>
+          <span class="fp-stat-sub">${tardies?.accumulated_time ? esc(tardies.accumulated_time) : "Sin sincronizar"}</span>
+        </button>
+        <button type="button" class="fp-stat-cell fp-stat-btn" data-go-tab="estudiantes">
+          <span class="fp-stat-lbl">Matrícula / Riesgo</span>
+          <span class="fp-stat-val">${st.total_students}${riskCount !== null ? ` · ${riskCount} alerta` : ""}</span>
+          <span class="fp-stat-sub">${withdrawn ? `${withdrawn} retirados excl.` : `${st.slides_count} diapos PPTX`}</span>
+        </button>
+      </div>
+    </section>
+  `;
+}
+
+function renderSyncMetaBanner(): string {
+  const meta = state.dash?.sync_meta;
+  if (!meta) return "";
+  const src = meta.sources_detected;
+  const warns = meta.warnings || [];
+  if (!src && !warns.length) return "";
+  return `
+    <section class="fp-warn-banner">
+      <div><strong>Fuente Lirmi:</strong> ${src ? `${src.files_scanned} archivo(s) · Notas: ${esc(src.grades_file || "—")} · Asist: ${esc(src.attendance_file || "—")} · Anot: ${esc(src.annotations_file || "—")} · Atrasos: ${esc(src.tardies_file || "—")} · Riesgo: ${esc(src.risk_file || "—")}` : ""}</div>
+      ${warns.length ? `<ul>${warns.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}
+    </section>
+  `;
+}
+
+function renderResumen(rep: ReportData, st: StatsData, details: DetailsPayload | null | undefined): string {
+  const attPct = rep.classAttendance ?? 0;
+  const pos = rep.positive ?? 0;
+  const neg = rep.negative ?? 0;
+  const totalConv = Math.max(1, pos + neg);
+  const posW = rep.positive === null && rep.negative === null ? 0 : Math.round((pos / totalConv) * 100);
+  const negW = rep.positive === null && rep.negative === null ? 0 : 100 - posW;
+
+  const gradeCovPct = st.total_students ? Math.round((st.with_grade / st.total_students) * 100) : 0;
+  const attCovPct = st.total_students ? Math.round((st.with_attendance / st.total_students) * 100) : 0;
+  const annSum = details?.annotations_summary;
+  const tardies = details?.tardies_summary;
+  const riskCount = details?.risk_students?.length ?? 0;
+
+  return `
+    ${renderSyncMetaBanner()}
+    <div class="fp-dash-grid">
+      <article class="fp-panel fp-chart-card">
+        <div class="fp-chart-head">
+          <h2 class="fp-panel-title" style="margin:0">Aprendizaje y Asistencia</h2>
+          <button type="button" class="fp-chart-link" data-go-tab="estudiantes">Ver estudiantes</button>
+        </div>
+        <div class="fp-gauge-wrap">
+          ${renderGaugeSvg(rep.classGrade)}
+          <div class="fp-dual-bars">
+            <div class="fp-h-bar-row">
+              <span class="fp-h-bar-lbl">Asist.</span>
+              <span class="fp-h-bar-track"><span class="fp-h-bar-fill is-ok" style="width:${Math.min(100, Math.max(0, attPct))}%"></span></span>
+              <span class="fp-h-bar-val">${rep.classAttendance === null ? "—" : esc(fmtNum(rep.classAttendance)) + "%"}</span>
+            </div>
+          </div>
+        </div>
+      </article>
+
+      <article class="fp-panel fp-chart-card">
+        <div class="fp-chart-head">
+          <h2 class="fp-panel-title" style="margin:0">Convivencia del Período</h2>
+          <button type="button" class="fp-chart-link" data-go-tab="anotaciones">Ver detalle</button>
+        </div>
+        <div class="fp-conv-numbers">
+          <div class="fp-band-box is-ok">
+            <div class="fp-band-title">Positivas</div>
+            <div class="fp-band-val">${esc(fmtNum(rep.positive, 0))}</div>
+          </div>
+          <div class="fp-band-box is-bad">
+            <div class="fp-band-title">Negativas</div>
+            <div class="fp-band-val">${esc(fmtNum(rep.negative, 0))}</div>
+          </div>
+        </div>
+        <div class="fp-progress-track" style="height:10px">
+          <div class="fp-progress-ok" style="width:${posW}%"></div>
+          <div class="fp-progress-bad" style="width:${negW}%"></div>
+        </div>
+        <div class="fp-pill-row">
+          ${annSum ? `<span class="fp-pill fp-pill-navy">Observaciones: ${annSum.observations ?? 0}</span><span class="fp-pill fp-pill-gold">Entrevistas: ${annSum.interviews ?? 0}</span>` : `<span class="fp-sub">En el PPTX solo se incluyen totales grupales.</span>`}
+        </div>
+      </article>
+
+      <article class="fp-panel fp-chart-card">
+        <div class="fp-chart-head">
+          <h2 class="fp-panel-title" style="margin:0">Atrasos y Alertas de Repitencia</h2>
+          <button type="button" class="fp-chart-link" data-go-tab="atrasos">Ver detalle</button>
+        </div>
+        ${
+          tardies || details?.risk_students
+            ? `<div class="fp-conv-numbers">
+                <div class="fp-band-box">
+                  <div class="fp-band-title">Total atrasos</div>
+                  <div class="fp-band-val">${esc(fmtNum(tardies?.total_tardies ?? 0, 0))}</div>
+                  <div class="fp-sub">${esc(tardies?.accumulated_time || "—")}</div>
+                </div>
+                <div class="fp-band-box ${riskCount > 0 ? "is-bad" : "is-ok"}">
+                  <div class="fp-band-title">Riesgo repitencia</div>
+                  <div class="fp-band-val">${riskCount}</div>
+                  <div class="fp-sub">${tardies?.students_tardy ? `Atrasados: ${esc(tardies.students_tardy)}` : "Estudiantes en alerta"}</div>
+                </div>
+              </div>`
+            : `<p class="fp-sub" style="margin:0">Usa <strong>Sincronizar rápido (CDP)</strong> para cargar atrasos, riesgo de repitencia, notas por asignatura y anotaciones individuales.</p>`
+        }
+        <div class="fp-dual-bars">
+          <div class="fp-h-bar-row">
+            <span class="fp-h-bar-lbl" style="width:76px">Con notas</span>
+            <span class="fp-h-bar-track"><span class="fp-h-bar-fill is-navy" style="width:${gradeCovPct}%"></span></span>
+            <span class="fp-h-bar-val" style="width:54px">${st.with_grade}/${st.total_students}</span>
+          </div>
+          <div class="fp-h-bar-row">
+            <span class="fp-h-bar-lbl" style="width:76px">Con asist.</span>
+            <span class="fp-h-bar-track"><span class="fp-h-bar-fill is-ok" style="width:${attCovPct}%"></span></span>
+            <span class="fp-h-bar-val" style="width:54px">${st.with_attendance}/${st.total_students}</span>
+          </div>
+        </div>
+      </article>
+
+      <article class="fp-panel fp-chart-card">
+        <div class="fp-chart-head">
+          <h2 class="fp-panel-title" style="margin:0">Mapa de Diapositivas (${st.slides_count} por PPTX)</h2>
+          <button type="button" class="fp-chart-link" data-go-tab="salidas">Ir a salidas</button>
+        </div>
+        <ol class="fp-slide-map">
+          <li><strong>Oración inicial</strong> · Escudo y acuarela de la Virgen María</li>
+          <li><strong>Aprendizaje y asistencia</strong> · Promedio ${esc(fmtNum(rep.classGrade))} y asistencia ${rep.classAttendance === null ? "Sin dato" : esc(fmtNum(rep.classAttendance)) + " %"}</li>
+          <li><strong>Anotaciones del período</strong> · Reconocimientos y acuerdos</li>
+          <li><strong>Primeros lugares en notas</strong> · ${Math.max(1, Math.ceil(st.top_grade.length / 8))} diapo(s)</li>
+          <li><strong>Primeros lugares en asistencia</strong> · ${Math.max(1, Math.ceil(st.top_attendance.length / 8))} diapo(s)</li>
+          <li><strong>Cierre por audiencia</strong> · Cobertura (Interno) / Acompañamiento (Apoderados)</li>
+        </ol>
+      </article>
+    </div>
+  `;
+}
+
+function renderEstudiantes(rep: ReportData, details: DetailsPayload | null | undefined): string {
+  const list: StudentDetail[] =
+    details?.students_detail && details.students_detail.length
+      ? details.students_detail
+      : rep.students.map((s, i) => ({
+          n_lista: i + 1,
+          name: s.name,
+          grade: s.grade,
+          attendance: s.attendance,
+          attendance_status: "",
+          subjects: {},
+          positive: 0,
+          negative: 0,
+          observations: 0,
+          interviews: 0,
+          annotations_total: 0,
+          tardies: 0,
+          tardies_justified: 0,
+          tardies_time: "",
+          risk_alert: "",
+          risk_insufficient: "",
+        }));
+
+  const q = state.detailSearch.trim().toLowerCase();
+  const filtered = list.filter((s) => {
+    if (q && !s.name.toLowerCase().includes(q)) return false;
+    if (state.detailFilter === "risk" && !s.risk_alert) return false;
+    if (state.detailFilter === "neg" && s.negative <= 0) return false;
+    if (state.detailFilter === "tardy" && s.tardies <= 0) return false;
+    return true;
+  });
+
+  const selected =
+    list.find((s) => s.name === state.selectedStudentName) || null;
+  const studentRecs = selected
+    ? (details?.annotations_records || []).filter(
+        (r) => r.student.toLowerCase() === selected.name.toLowerCase()
+      )
+    : [];
+
+  return `
+    <div class="fp-stack">
+      <section class="fp-panel fp-stack">
+        <div class="fp-chart-head">
+          <div>
+            <h2 class="fp-panel-title" style="margin:0">Vista Integral de Jefatura por Estudiante (${filtered.length}/${list.length})</h2>
+            <div class="fp-sub">Haz clic en cualquier estudiante para ver sus notas por asignatura y su historial de anotaciones.</div>
+          </div>
+          ${details?.withdrawn_count ? `<span class="fp-pill fp-pill-gold">${details.withdrawn_count} retirado(s) excluidos</span>` : ""}
+        </div>
+
+        <div class="fp-toolbar">
+          <input id="inpSearchDetail" class="fp-input" value="${esc(state.detailSearch)}" placeholder="Buscar estudiante..." />
+          <div class="fp-filter-pills">
+            ${(
+              [
+                ["all", "Todos"],
+                ["risk", "En riesgo"],
+                ["neg", "Con negativas"],
+                ["tardy", "Con atrasos"],
+              ] as [typeof state.detailFilter, string][]
+            )
+              .map(
+                ([k, lbl]) =>
+                  `<button type="button" class="fp-tab ${state.detailFilter === k ? "is-active" : ""}" data-detail-filter="${k}">${lbl}</button>`
+              )
+              .join("")}
+          </div>
+        </div>
+
+        <div class="fp-table-wrap">
+          <table class="fp-table">
+            <thead>
+              <tr>
+                <th class="fp-center" style="width:42px">N°</th>
+                <th>Estudiante</th>
+                <th class="fp-right" style="width:74px">Prom.</th>
+                <th class="fp-right" style="width:78px">Asist.</th>
+                <th class="fp-center" style="width:150px">Anotaciones</th>
+                <th class="fp-right" style="width:110px">Atrasos</th>
+                <th style="width:110px">Alerta</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                filtered.length
+                  ? filtered
+                      .map((s) => {
+                        const isSel = selected?.name === s.name;
+                        return `
+                          <tr class="fp-row-clickable ${isSel ? "fp-row-selected" : ""}" data-select-student="${esc(s.name)}">
+                            <td class="fp-center fp-muted">${s.n_lista ?? "—"}</td>
+                            <td><strong>${esc(s.name)}</strong></td>
+                            <td class="fp-right fp-num"><strong>${esc(fmtNum(s.grade, 1))}</strong></td>
+                            <td class="fp-right fp-num">${s.attendance === null ? "—" : esc(fmtNum(s.attendance, 0)) + "%"}</td>
+                            <td class="fp-center">
+                              <span class="fp-badge fp-badge-pos">+${s.positive}</span>
+                              <span class="fp-badge fp-badge-neg">-${s.negative}</span>
+                              ${s.observations ? `<span class="fp-badge fp-badge-obs">${s.observations}o</span>` : ""}
+                            </td>
+                            <td class="fp-right fp-num">${s.tardies > 0 ? `<strong>${s.tardies}</strong> <span class="fp-muted">(${esc(s.tardies_time)})</span>` : `<span class="fp-muted">0</span>`}</td>
+                            <td>${s.risk_alert ? `<span class="fp-badge fp-badge-risk">${esc(s.risk_alert)}</span>` : `<span class="fp-muted">—</span>`}</td>
+                          </tr>`;
+                      })
+                      .join("")
+                  : `<tr><td colspan="7" class="fp-center fp-muted" style="padding:18px">Sin estudiantes en este filtro.</td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      ${
+        selected
+          ? `<section class="fp-detail-box">
+              <div class="fp-chart-head">
+                <div>
+                  <h3 class="fp-panel-title" style="margin:0">${esc(selected.name)}</h3>
+                  <div class="fp-sub">
+                    Promedio: <strong>${esc(fmtNum(selected.grade, 1))}</strong> ·
+                    Asistencia: <strong>${selected.attendance === null ? "—" : esc(fmtNum(selected.attendance, 0)) + "%"}</strong>
+                    ${selected.attendance_status ? ` (${esc(selected.attendance_status)})` : ""} ·
+                    Atrasos: <strong>${selected.tardies}</strong> (${esc(selected.tardies_time || "0 min")})
+                  </div>
+                </div>
+                <button type="button" id="btnCloseStudentDetail" class="fp-btn fp-btn-ghost">Cerrar ficha</button>
+              </div>
+
+              ${
+                Object.keys(selected.subjects || {}).length
+                  ? `<div>
+                      <div class="fp-stat-lbl" style="margin-bottom:6px">Promedios por asignatura (${esc(rep.period)})</div>
+                      <div class="fp-subj-grid">
+                        ${Object.entries(selected.subjects)
+                          .map(([subj, val]) => {
+                            const isLow = typeof val === "number" && val < 4.0;
+                            return `
+                              <div class="fp-subj-chip">
+                                <span>${esc(subj.replace(/^\(\*\*\)\s*/, ""))}</span>
+                                <span class="fp-subj-grade ${isLow ? "is-low" : ""}">${esc(val ?? "—")}</span>
+                              </div>`;
+                          })
+                          .join("")}
+                      </div>
+                    </div>`
+                  : ""
+              }
+
+              <div>
+                <div class="fp-chart-head" style="margin-bottom:6px">
+                  <div class="fp-stat-lbl">Registros de convivencia del estudiante (${studentRecs.length})</div>
+                  <button type="button" class="fp-chart-link" id="btnGoStudentAnn" data-ann-student="${esc(selected.name)}">Abrir en pestaña Anotaciones</button>
+                </div>
+                <div class="fp-rec-list" style="max-height:260px">
+                  ${
+                    studentRecs.length
+                      ? studentRecs
+                          .map(
+                            (r) => `
+                              <div class="fp-rec-card">
+                                <div class="fp-rec-head">
+                                  <div>${renderKindBadge(r.kind, r.type)} <strong>${esc(r.motivo || r.subject || "Registro")}</strong></div>
+                                  <span class="fp-rec-meta">${esc(r.date)} · ${esc(r.author)}</span>
+                                </div>
+                                ${r.category || r.subject ? `<div class="fp-rec-meta">${esc([r.subject, r.category].filter(Boolean).join(" · "))}</div>` : ""}
+                                ${r.detail ? `<div class="fp-rec-text">${esc(r.detail)}</div>` : ""}
+                                ${r.agreements ? `<div class="fp-rec-meta"><strong>Acuerdos:</strong> ${esc(r.agreements)}</div>` : ""}
+                              </div>`
+                          )
+                          .join("")
+                      : `<div class="fp-muted">Sin anotaciones/observaciones individuales registradas en el rango actual.</div>`
+                  }
+                </div>
+              </div>
+            </section>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function renderAnotaciones(details: DetailsPayload | null | undefined): string {
+  const allRecs = details?.annotations_records || [];
+  const annSum = details?.annotations_summary;
+  const studentNames = Array.from(new Set(allRecs.map((r) => r.student).filter(Boolean))).sort((a, b) =>
+    a.localeCompare(b, "es")
+  );
+  const q = state.annSearch.trim().toLowerCase();
+  const filtered = allRecs.filter((r) => {
+    if (state.annKindFilter !== "all" && r.kind !== state.annKindFilter) return false;
+    if (state.annStudentFilter && r.student !== state.annStudentFilter) return false;
+    if (q) {
+      const hay = `${r.student} ${r.subject} ${r.motivo} ${r.category} ${r.author} ${r.detail} ${r.agreements}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  return `
+    <section class="fp-panel fp-stack">
+      <div class="fp-chart-head">
+        <div>
+          <h2 class="fp-panel-title" style="margin:0">Bitácora de Anotaciones, Observaciones y Entrevistas (${filtered.length}/${allRecs.length})</h2>
+          <div class="fp-sub">Solo visible en tu panel local privado. Nunca se exporta detalle individual a las presentaciones PPTX.</div>
+        </div>
+        ${
+          annSum
+            ? `<div class="fp-pill-row">
+                <span class="fp-badge fp-badge-pos">Positivas: ${annSum.positive ?? 0}</span>
+                <span class="fp-badge fp-badge-neg">Negativas: ${annSum.negative ?? 0}</span>
+                <span class="fp-badge fp-badge-obs">Observaciones: ${annSum.observations ?? 0}</span>
+                <span class="fp-badge fp-badge-ent">Entrevistas: ${annSum.interviews ?? 0}</span>
+              </div>`
+            : ""
+        }
+      </div>
+
+      ${
+        allRecs.length === 0
+          ? `<div class="fp-muted" style="padding:14px">No hay registros individuales cargados aún. Usa <strong>Sincronizar rápido (CDP)</strong> para traer el historial desde Lirmi.</div>`
+          : `<div class="fp-toolbar">
+              <input id="inpSearchAnn" class="fp-input" value="${esc(state.annSearch)}" placeholder="Buscar por motivo, asignatura, detalle o docente..." />
+              <select id="selAnnStudent" class="fp-select" style="max-width:260px">
+                <option value="">Todos los estudiantes</option>
+                ${studentNames
+                  .map((n) => `<option value="${esc(n)}" ${n === state.annStudentFilter ? "selected" : ""}>${esc(n)}</option>`)
+                  .join("")}
+              </select>
+            </div>
+            <div class="fp-filter-pills">
+              ${(
+                [
+                  ["all", "Todas"],
+                  ["positive", "Positivas"],
+                  ["negative", "Negativas"],
+                  ["observations", "Observaciones"],
+                  ["interviews", "Entrevistas"],
+                ] as [typeof state.annKindFilter, string][]
+              )
+                .map(
+                  ([k, lbl]) =>
+                    `<button type="button" class="fp-tab ${state.annKindFilter === k ? "is-active" : ""}" data-ann-filter="${k}">${lbl}</button>`
+                )
+                .join("")}
+            </div>
+            <div class="fp-rec-list">
+              ${
+                filtered.length
+                  ? filtered
+                      .map(
+                        (r) => `
+                          <article class="fp-rec-card">
+                            <div class="fp-rec-head">
+                              <div>${renderKindBadge(r.kind, r.type)} <strong>${esc(r.student)}</strong></div>
+                              <span class="fp-rec-meta">${esc(r.date)} · ${esc(r.author)}</span>
+                            </div>
+                            <div class="fp-rec-meta">${esc([r.subject, r.motivo, r.category].filter(Boolean).join(" · "))}</div>
+                            ${r.detail ? `<div class="fp-rec-text">${esc(r.detail)}</div>` : ""}
+                            ${r.agreements ? `<div class="fp-rec-meta"><strong>Acuerdos:</strong> ${esc(r.agreements)}</div>` : ""}
+                          </article>`
+                      )
+                      .join("")
+                  : `<div class="fp-muted" style="padding:16px">Ningún registro coincide con los filtros seleccionados.</div>`
+              }
+            </div>`
+      }
+    </section>
+  `;
+}
+
+function renderAtrasosYRiesgo(details: DetailsPayload | null | undefined): string {
+  const tardies = details?.tardies_summary;
+  const studentsTardy = [...(details?.students_detail || [])]
+    .filter((s) => s.tardies > 0)
+    .sort((a, b) => b.tardies - a.tardies);
+  const risks = details?.risk_students || [];
+
+  return `
+    <div class="fp-grid-2">
+      <section class="fp-panel fp-stack">
+        <div class="fp-chart-head">
+          <h2 class="fp-panel-title" style="margin:0">Atrasos por Estudiante</h2>
+          ${tardies ? `<span class="fp-pill fp-pill-navy">${tardies.total_tardies} atrasos · ${esc(tardies.accumulated_time || "—")}</span>` : ""}
+        </div>
+        ${
+          tardies
+            ? `<div class="fp-pill-row">
+                ${tardies.students_tardy ? `<span class="fp-pill fp-pill-gold">Estudiantes: ${esc(tardies.students_tardy)}</span>` : ""}
+                ${tardies.justified ? `<span class="fp-pill fp-pill-navy">Justificados: ${esc(tardies.justified)}</span>` : ""}
+                ${tardies.daily_avg_label ? `<span class="fp-pill fp-pill-navy">Prom/día: ${esc(tardies.daily_avg_label)}</span>` : ""}
+              </div>`
+            : ""
+        }
+        <div class="fp-table-wrap">
+          <table class="fp-table">
+            <thead>
+              <tr>
+                <th>Estudiante</th>
+                <th class="fp-right" style="width:76px">Atrasos</th>
+                <th class="fp-right" style="width:74px">Justif.</th>
+                <th class="fp-right" style="width:130px">Tiempo acum.</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                studentsTardy.length
+                  ? studentsTardy
+                      .map(
+                        (s) => `
+                          <tr>
+                            <td><strong>${esc(s.name)}</strong></td>
+                            <td class="fp-right fp-num"><strong>${s.tardies}</strong></td>
+                            <td class="fp-right fp-num">${s.tardies_justified}</td>
+                            <td class="fp-right fp-num">${esc(s.tardies_time)}</td>
+                          </tr>`
+                      )
+                      .join("")
+                  : `<tr><td colspan="4" class="fp-center fp-muted" style="padding:18px">Sin atrasos registrados o falta sincronizar vía CDP.</td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="fp-panel fp-stack">
+        <div class="fp-chart-head">
+          <h2 class="fp-panel-title" style="margin:0">Alerta Temprana / Riesgo de Repitencia</h2>
+          <span class="fp-pill ${risks.length ? "fp-pill-gold" : "fp-pill-navy"}">${risks.length} estudiante(s)</span>
+        </div>
+        <div class="fp-table-wrap">
+          <table class="fp-table">
+            <thead>
+              <tr>
+                <th>Estudiante</th>
+                <th class="fp-center" style="width:88px">Asig. Insuf.</th>
+                <th class="fp-right" style="width:76px">Asist.</th>
+                <th class="fp-right" style="width:68px">Prom.</th>
+                <th style="width:110px">Alerta</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                risks.length
+                  ? risks
+                      .map(
+                        (r) => `
+                          <tr>
+                            <td><strong>${esc(r.name)}</strong></td>
+                            <td class="fp-center">${esc(r.insufficient_subjects)}</td>
+                            <td class="fp-right fp-num">${r.attendance === null ? "—" : esc(fmtNum(r.attendance, 0)) + "%"}</td>
+                            <td class="fp-right fp-num">${esc(fmtNum(r.average, 1))}</td>
+                            <td><span class="fp-badge fp-badge-risk">${esc(r.alert || "Alerta")}</span></td>
+                          </tr>`
+                      )
+                      .join("")
+                  : `<tr><td colspan="5" class="fp-center fp-muted" style="padding:18px">Sin estudiantes en alerta de repitencia.</td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  `;
+}
+
+function renderRankingTable(title: string, rows: RankingRow[], isPercent: boolean): string {
+  const body = rows.length
+    ? rows
+        .map((r) => {
+          const badgeCls = r.rank === 1 ? "is-gold" : r.rank === 2 ? "is-silver" : r.rank === 3 ? "is-bronze" : "";
+          return `
+            <tr>
+              <td class="fp-center"><span class="fp-rank-badge ${badgeCls}">${r.rank}°</span></td>
+              <td>${esc(r.name)}</td>
+              <td class="fp-num fp-right"><strong>${esc(fmtNum(r.value, 4))}${isPercent ? " %" : ""}</strong></td>
+            </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="3" class="fp-muted fp-center" style="padding:18px">Sin valores disponibles para este período.</td></tr>`;
+
+  return `
+    <section class="fp-panel">
+      <div class="fp-chart-head" style="margin-bottom:10px">
+        <h2 class="fp-panel-title" style="margin:0">${esc(title)}</h2>
+        <span class="fp-pill fp-pill-navy">${rows.length} en cuadro</span>
+      </div>
+      <div class="fp-table-wrap">
+        <table class="fp-table">
+          <thead>
+            <tr>
+              <th class="fp-center" style="width:74px">Puesto</th>
+              <th>Estudiante</th>
+              <th class="fp-right" style="width:110px">${isPercent ? "Asistencia" : "Promedio"}</th>
+            </tr>
+          </thead>
+          <tbody>${body}</tbody>
+        </table>
+      </div>
+      <p class="fp-sub" style="margin:8px 0 0 0">Puestos compartidos en caso de empate; incluye todos los empatados en el 10° lugar.</p>
+    </section>
+  `;
+}
+
+function renderRankings(st: StatsData): string {
+  return `
+    <div class="fp-grid-2">
+      ${renderRankingTable("Primeros lugares en notas", st.top_grade, false)}
+      ${renderRankingTable("Primeros lugares en asistencia", st.top_attendance, true)}
+    </div>
+  `;
+}
+
+function renderNomina(rep: ReportData): string {
+  const q = state.search.trim().toLowerCase();
+  const rows = rep.students
+    .map((s, idx) => ({ s, idx }))
+    .filter(({ s }) => !q || s.name.toLowerCase().includes(q));
+
+  return `
+    <section class="fp-panel fp-stack">
+      <div class="fp-chart-head">
+        <div>
+          <h2 class="fp-panel-title" style="margin:0">Datos del Curso y Nómina para PPTX</h2>
+          <div class="fp-sub">Los cambios se validan con el esquema exacto de <code>scripts/generar.cjs</code>.</div>
+        </div>
+        <div class="fp-controls">
+          ${state.dirty ? `<span class="fp-pill fp-pill-gold">Cambios sin guardar</span>` : ""}
+          <button type="button" id="btnSaveDraft" class="fp-btn fp-btn-primary" ${state.busy ? "disabled" : ""}>Guardar cambios</button>
+        </div>
+      </div>
+
+      <div class="fp-meta-grid">
+        <label class="fp-field"><span>Curso</span><input id="inpCourse" class="fp-input" value="${esc(rep.course)}" /></label>
+        <label class="fp-field"><span>Período</span><input id="inpPeriod" class="fp-input" value="${esc(rep.period)}" /></label>
+        <label class="fp-field"><span>Fecha de corte</span><input id="inpCutoff" class="fp-input" value="${esc(rep.cutoff)}" /></label>
+        <label class="fp-field"><span>Promedio curso (1-7)</span><input id="inpClassGrade" type="number" step="0.1" min="1" max="7" class="fp-input" value="${rep.classGrade ?? ""}" placeholder="null" /></label>
+        <label class="fp-field"><span>Asistencia % (0-100)</span><input id="inpClassAtt" type="number" step="0.1" min="0" max="100" class="fp-input" value="${rep.classAttendance ?? ""}" placeholder="null" /></label>
+        <label class="fp-field"><span>Anot. positivas</span><input id="inpPos" type="number" step="1" min="0" class="fp-input" value="${rep.positive ?? ""}" placeholder="null" /></label>
+        <label class="fp-field"><span>Anot. negativas</span><input id="inpNeg" type="number" step="1" min="0" class="fp-input" value="${rep.negative ?? ""}" placeholder="null" /></label>
+      </div>
+
+      <div class="fp-toolbar" style="margin:0">
+        <input id="inpSearchStudent" class="fp-input" value="${esc(state.search)}" placeholder="Buscar estudiante en nómina..." />
+        <button type="button" id="btnAddStudent" class="fp-btn">+ Agregar estudiante</button>
+      </div>
+
+      <div class="fp-table-wrap">
+        <table class="fp-table">
+          <thead>
+            <tr>
+              <th style="width:46px" class="fp-center">#</th>
+              <th>Nombre oficial</th>
+              <th style="width:120px">Promedio</th>
+              <th style="width:120px">Asistencia %</th>
+              <th style="width:52px" class="fp-center">Quitar</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              rows.length
+                ? rows
+                    .map(
+                      ({ s, idx }) => `
+                        <tr data-student-row="${idx}">
+                          <td class="fp-center fp-muted">${idx + 1}</td>
+                          <td><input class="fp-cell-input" data-st-field="name" value="${esc(s.name)}" /></td>
+                          <td><input class="fp-cell-input fp-num" type="number" step="0.1" min="1" max="7" data-st-field="grade" value="${s.grade ?? ""}" placeholder="null" /></td>
+                          <td><input class="fp-cell-input fp-num" type="number" step="0.1" min="0" max="100" data-st-field="attendance" value="${s.attendance ?? ""}" placeholder="null" /></td>
+                          <td class="fp-center"><button type="button" class="fp-btn fp-btn-ghost" data-del-student="${idx}" title="Eliminar fila">${ICONS.trash}</button></td>
+                        </tr>`
+                    )
+                    .join("")
+                : `<tr><td colspan="5" class="fp-center fp-muted" style="padding:18px">Sin estudiantes en el filtro actual.</td></tr>`
+            }
+          </tbody>
+        </table>
+      </div>
+    </section>
+  `;
+}
+
+function renderSalidas(dash: DashboardPayload): string {
+  const files = dash.existing_files || [];
+  const canCtx = Boolean(state.caps.updateModelContext);
+  const canOpen = Boolean(state.caps.openLinks);
+  return `
+    <div class="fp-stack">
+      <section class="fp-panel fp-stack">
+        <div class="fp-chart-head">
+          <div>
+            <h2 class="fp-panel-title" style="margin:0">Generación de Presentaciones Editables (PPTX)</h2>
+            <div class="fp-sub">Cada ejecución crea una subcarpeta con fecha/hora para no sobrescribir versiones previas.</div>
+          </div>
+          <button type="button" id="btnGenSalidas" class="fp-btn fp-btn-primary" ${state.busy ? "disabled" : ""}>${ICONS.ppt} Generar ambos PPTX</button>
+        </div>
+
+        <label class="fp-field">
+          <span>Carpeta privada de salida (local, evitar carpetas compartidas)</span>
+          <input id="inpOutDirSalidas" class="fp-input" value="${esc(state.outDirDraft)}" />
+        </label>
+
+        <div class="fp-grid-2">
+          <div class="fp-audience-card">
+            <div class="fp-pill fp-pill-navy">jefatura-interno.pptx</div>
+            <p class="fp-sub" style="margin:6px 0 0 0">Incluye oración, indicadores del curso, anotaciones agregadas, rankings con empates y diapositiva de <strong>cobertura para revisión pedagógica</strong>.</p>
+          </div>
+          <div class="fp-audience-card">
+            <div class="fp-pill fp-pill-gold">jefatura-apoderados.pptx</div>
+            <p class="fp-sub" style="margin:6px 0 0 0">Lenguaje cercano para familias y diapositiva de cierre <strong>¿Cómo acompañamos al curso?</strong> con compromisos colectivos.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="fp-panel fp-stack">
+        <div class="fp-chart-head">
+          <h2 class="fp-panel-title" style="margin:0">Archivos encontrados en carpeta (${files.length})</h2>
+          ${canCtx && files.length ? `<button type="button" id="btnAttachSalidas" class="fp-btn fp-btn-ghost">${ICONS.sparkles} Adjuntar últimas rutas al chat</button>` : ""}
+        </div>
+        <div class="fp-files-list">
+          ${
+            files.length
+              ? files
+                  .map(
+                    (f) => `
+                      <div class="fp-file-row">
+                        <div>
+                          <div class="fp-file-name">${esc(f.name)}</div>
+                          <div class="fp-sub">${esc(f.audience || "Informe")} · ${esc(f.size_kb)} KB · ${esc(f.modified || "")}</div>
+                        </div>
+                        <div class="fp-controls">
+                          ${canOpen ? `<button type="button" class="fp-btn fp-btn-ghost" data-open-uri="${esc(f.uri)}">${ICONS.external} Abrir</button>` : ""}
+                          <button type="button" class="fp-btn fp-btn-ghost" data-copy-path="${esc(f.path)}">Copiar ruta</button>
+                        </div>
+                      </div>`
+                  )
+                  .join("")
+              : `<div class="fp-muted">No hay archivos .pptx aún en esta carpeta. Pulsa «Generar ambos PPTX».</div>`
+          }
+        </div>
+      </section>
+    </div>
+  `;
+}
+
+function render(): void {
+  const root = document.getElementById("app");
+  if (!root) return;
+  const dash = state.dash;
+  const rep = state.draft || dash?.report || null;
+  const st = dash?.stats || null;
+  const details = dash?.details || null;
+  const fileCount = dash?.existing_files?.length || 0;
+
+  const syncPopover =
+    state.openPopover === "sync"
+      ? `<div id="syncPopover" class="fp-popover fp-popover-wide" role="dialog" aria-label="Sincronizar con Lirmi">
+          <div class="fp-popover-title">Sincronizar con Lirmi (Solo lectura)</div>
+          <label class="fp-field">
+            <span>Curso de jefatura</span>
+            <select id="selSyncCourse" class="fp-select">${renderCourseSelectOptions()}</select>
+          </label>
+          <label class="fp-field">
+            <span>Período</span>
+            <select id="selSyncPeriod" class="fp-select">
+              <option value="Primer semestre 2026" ${state.syncPeriod === "Primer semestre 2026" ? "selected" : ""}>1° Semestre 2026</option>
+              <option value="Segundo semestre 2026" ${state.syncPeriod === "Segundo semestre 2026" ? "selected" : ""}>2° Semestre 2026</option>
+            </select>
+          </label>
+          <div class="fp-inline-form">
+            <label class="fp-field" style="flex:1">
+              <span>Desde (Asist/Anot)</span>
+              <input id="inpSyncStart" class="fp-input" value="${esc(state.syncStartDate)}" />
+            </label>
+            <label class="fp-field" style="flex:1">
+              <span>Corte</span>
+              <input id="inpSyncCutoff" class="fp-input" value="${esc(state.syncCutoff)}" />
+            </label>
+          </div>
+          <button type="button" id="btnFastSyncCdp" class="fp-btn fp-btn-primary" style="width:100%" ${state.busy ? "disabled" : ""}>${ICONS.refresh} Sincronizar rápido (CDP)</button>
+          <button type="button" id="btnLaunchChrome" class="fp-btn" style="width:100%" ${state.busy ? "disabled" : ""}>${ICONS.globe} Abrir Chrome Lirmi</button>
+          ${
+            state.caps.message
+              ? `<button type="button" id="btnSyncBrowser" class="fp-btn fp-btn-ghost" style="width:100%" ${state.busy ? "disabled" : ""}>${ICONS.sparkles} Sincronizar vía Navegador IA</button>`
+              : ""
+          }
+          <div class="fp-divider"></div>
+          <label class="fp-field">
+            <span>O reprocesar carpeta de exportaciones (.xls/.xlsx/.csv)</span>
+            <div class="fp-inline-form">
+              <input id="inpSyncFolder" class="fp-input" value="${esc(state.syncFolderDraft)}" placeholder="Ej: D:\\Lirmi_Jefatura" />
+              <button type="button" id="btnSyncFolder" class="fp-btn" ${state.busy ? "disabled" : ""}>Importar</button>
+            </div>
+          </label>
+        </div>`
+      : "";
+
+  const loadPopover =
+    state.openPopover === "load"
+      ? `<div id="loadPopover" class="fp-popover fp-popover-wide" role="dialog" aria-label="Cargar o limpiar datos">
+          <div class="fp-popover-title">JSON / Pruebas / Privacidad</div>
+          <div class="fp-popover-actions-col">
+            <label class="fp-btn" style="width:100%" for="inpPopoverFile">${ICONS.upload} Seleccionar archivo .json</label>
+            <input id="inpPopoverFile" type="file" accept=".json,application/json" style="display:none" />
+            <button type="button" id="btnPopoverDemo" class="fp-btn" style="width:100%">${ICONS.sparkles} Cargar ejemplo ficticio</button>
+          </div>
+          <div class="fp-divider"></div>
+          <label class="fp-field">
+            <span>O pegar JSON validado</span>
+            <textarea id="txtJsonPaste" rows="3" class="fp-textarea" placeholder='{"course":"6° básico",...}'>${esc(state.jsonPasteDraft)}</textarea>
+          </label>
+          <div class="fp-popover-actions">
+            <button type="button" id="btnClearPrivate" class="fp-btn fp-btn-ghost">${ICONS.trash} Limpiar sesión</button>
+            <button type="button" id="btnApplyJsonPaste" class="fp-btn fp-btn-primary">Cargar JSON</button>
+          </div>
+        </div>`
+      : "";
+
+  const filesPopover =
+    state.openPopover === "files"
+      ? `<div id="filesPopover" class="fp-popover fp-popover-wide" role="dialog" aria-label="Carpeta de salida y archivos">
+          <div class="fp-popover-title">Salidas PPTX (${fileCount})</div>
+          <label class="fp-field">
+            <span>Carpeta destino</span>
+            <input id="inpPopoverOutDir" class="fp-input" value="${esc(state.outDirDraft)}" />
+          </label>
+          <div class="fp-popover-actions">
+            <button type="button" id="btnRefreshFiles" class="fp-btn fp-btn-ghost">Actualizar</button>
+            <button type="button" id="btnPopoverGenerate" class="fp-btn fp-btn-primary" ${!rep || state.busy ? "disabled" : ""}>Generar PPTX</button>
+          </div>
+        </div>`
+      : "";
+
+  let mainHtml = "";
+  if (!dash) {
+    mainHtml = `<section class="fp-panel fp-muted">Conectando con Centro Jefatura CSM...</section>`;
+  } else if (!dash.has_data || !rep || !st) {
+    mainHtml = renderOnboarding();
+  } else {
+    mainHtml = renderSummaryStrip(rep, st, details);
+    if (state.tab === "resumen") mainHtml += renderResumen(rep, st, details);
+    else if (state.tab === "estudiantes") mainHtml += renderEstudiantes(rep, details);
+    else if (state.tab === "anotaciones") mainHtml += renderAnotaciones(details);
+    else if (state.tab === "atrasos") mainHtml += renderAtrasosYRiesgo(details);
+    else if (state.tab === "rankings") mainHtml += renderRankings(st);
+    else if (state.tab === "nomina") mainHtml += renderNomina(rep);
+    else mainHtml += renderSalidas(dash);
+  }
+
+  const annCount = details?.annotations_records?.length || 0;
+  const riskCount = details?.risk_students?.length || 0;
+
+  root.innerHTML = `
+    <div class="fp-shell">
+      <header class="fp-header">
+        <div class="fp-brand">
+          ${SHIELD_SVG}
+          <div>
+            <h1 class="fp-title">Centro Jefatura</h1>
+            <div class="fp-sub">Colegio Santa María · ${esc(rep ? `${rep.course} · ${rep.period}` : state.syncCourse)}${dash?.updated_at && dash.has_data ? ` · ${esc(dash.source_label)}` : ""}</div>
+          </div>
+        </div>
+        <div class="fp-controls">
+          <button type="button" id="btnTopChrome" class="fp-btn" ${state.busy ? "disabled" : ""} title="Abrir Chrome dedicado en Lirmi">${ICONS.globe} Chrome Lirmi</button>
+          <div class="fp-popover-anchor">
+            <div class="fp-split-btn">
+              <button type="button" id="btnSyncPrimary" class="fp-btn fp-btn-primary fp-split-main" ${state.busy ? "disabled" : ""}>${ICONS.refresh} Sincronizar rápido</button>
+              <button type="button" id="btnSyncMenu" class="fp-btn fp-btn-primary fp-split-caret" aria-label="Opciones de sincronización Lirmi">${ICONS.chevron}</button>
+            </div>
+            ${syncPopover}
+          </div>
+          <div class="fp-popover-anchor">
+            <button type="button" id="btnToggleLoad" class="fp-btn">${ICONS.upload} JSON / Demo</button>
+            ${loadPopover}
+          </div>
+          <div class="fp-popover-anchor">
+            <button type="button" id="btnToggleFiles" class="fp-btn">${ICONS.folder} Salidas (${fileCount})</button>
+            ${filesPopover}
+          </div>
+          <button type="button" id="btnTopGenerate" class="fp-btn" ${!rep || state.busy ? "disabled" : ""}>${ICONS.ppt} PPTX</button>
+          <button type="button" id="btnThemeToggle" class="fp-btn fp-btn-ghost" title="Cambiar tema claro/oscuro">${ICONS.sun}</button>
+        </div>
+      </header>
+
+      ${
+        dash?.has_data
+          ? `<nav class="fp-tabs" role="tablist" aria-label="Vistas de Centro Jefatura">
+              ${(
+                [
+                  ["resumen", "Resumen"],
+                  ["estudiantes", `Estudiantes (${st?.total_students ?? 0})`],
+                  ["anotaciones", `Anotaciones${annCount ? ` (${annCount})` : ""}`],
+                  ["atrasos", `Atrasos y Riesgo${riskCount ? ` (${riskCount})` : ""}`],
+                  ["rankings", "Rankings"],
+                  ["nomina", "Nómina (PPT)"],
+                  ["salidas", `Salidas (${fileCount})`],
+                ] as [TabKey, string][]
+              )
+                .map(
+                  ([key, label]) =>
+                    `<button type="button" role="tab" aria-selected="${state.tab === key}" class="fp-tab ${state.tab === key ? "is-active" : ""}" data-tab="${key}">${label}</button>`
+                )
+                .join("")}
+            </nav>`
+          : ""
+      }
+
+      <div id="fpToast" role="status" aria-live="polite" class="fp-toast is-${state.toastTone} ${state.toast ? "is-visible" : ""}">${esc(state.toast)}</div>
+      <main class="fp-stack">${mainHtml}</main>
+    </div>
+  `;
+
+  bindEvents();
+}
+
+function bindFileInput(id: string): void {
+  document.getElementById(id)?.addEventListener("change", (ev) => {
+    const file = (ev.target as HTMLInputElement).files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        void handleParseJsonText(reader.result);
+      }
+    };
+    reader.readAsText(file, "utf-8");
+  });
+}
+
+function keepFocusInput(id: string, onUpdate: (val: string) => void): void {
+  document.getElementById(id)?.addEventListener("input", (e) => {
+    onUpdate((e.target as HTMLInputElement).value);
+    render();
+    const inp = document.getElementById(id) as HTMLInputElement | null;
+    if (inp) {
+      inp.focus();
+      inp.setSelectionRange(inp.value.length, inp.value.length);
+    }
+  });
+}
+
+function bindEvents(): void {
+  document.getElementById("btnTopChrome")?.addEventListener("click", () => void handleLaunchChromeLirmi());
+  document.getElementById("btnSyncPrimary")?.addEventListener("click", () => void handleFastSyncCdp());
+  document.getElementById("btnSyncMenu")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.openPopover = state.openPopover === "sync" ? null : "sync";
+    render();
+  });
+  document.getElementById("btnToggleLoad")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.openPopover = state.openPopover === "load" ? null : "load";
+    render();
+  });
+  document.getElementById("btnToggleFiles")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.openPopover = state.openPopover === "files" ? null : "files";
+    render();
+  });
+  document.getElementById("btnThemeToggle")?.addEventListener("click", () => {
+    applyTheme(state.darkMode ? "light" : "dark");
+  });
+  document.getElementById("btnTopGenerate")?.addEventListener("click", () => void handleGeneratePpts());
+  document.getElementById("btnPopoverGenerate")?.addEventListener("click", () => void handleGeneratePpts());
+  document.getElementById("btnGenSalidas")?.addEventListener("click", () => void handleGeneratePpts());
+  document.getElementById("btnOnboardDemo")?.addEventListener("click", () => void handleLoadDemo());
+  document.getElementById("btnPopoverDemo")?.addEventListener("click", () => void handleLoadDemo());
+  document.getElementById("btnClearPrivate")?.addEventListener("click", () => void handleClearData());
+  document.getElementById("btnRefreshFiles")?.addEventListener("click", () => void refreshDashboard());
+  document.getElementById("btnAttachSalidas")?.addEventListener("click", () => void attachOutputContext());
+
+  // Sync popover controls
+  document.getElementById("selSyncCourse")?.addEventListener("change", (e) => {
+    state.syncCourse = (e.target as HTMLSelectElement).value;
+  });
+  document.getElementById("selSyncPeriod")?.addEventListener("change", (e) => {
+    state.syncPeriod = (e.target as HTMLSelectElement).value;
+    state.syncStartDate = defaultStartForPeriod(state.syncPeriod, state.syncCutoff);
+    const inpStart = document.getElementById("inpSyncStart") as HTMLInputElement | null;
+    if (inpStart) inpStart.value = state.syncStartDate;
+  });
+  document.getElementById("inpSyncStart")?.addEventListener("input", (e) => {
+    state.syncStartDate = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpSyncCutoff")?.addEventListener("input", (e) => {
+    state.syncCutoff = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpSyncFolder")?.addEventListener("input", (e) => {
+    state.syncFolderDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("btnFastSyncCdp")?.addEventListener("click", () => void handleFastSyncCdp());
+  document.getElementById("btnLaunchChrome")?.addEventListener("click", () => void handleLaunchChromeLirmi());
+  document.getElementById("btnSyncFolder")?.addEventListener("click", () => void handleSyncExportsFolder());
+  document.getElementById("btnSyncBrowser")?.addEventListener("click", () => void handleSyncViaBrowser());
+
+  // Onboarding controls
+  document.getElementById("selOnboardCourse")?.addEventListener("change", (e) => {
+    state.syncCourse = (e.target as HTMLSelectElement).value;
+  });
+  document.getElementById("selOnboardPeriod")?.addEventListener("change", (e) => {
+    state.syncPeriod = (e.target as HTMLSelectElement).value;
+    state.syncStartDate = defaultStartForPeriod(state.syncPeriod, state.syncCutoff);
+    const inpStart = document.getElementById("inpOnboardStart") as HTMLInputElement | null;
+    if (inpStart) inpStart.value = state.syncStartDate;
+  });
+  document.getElementById("inpOnboardStart")?.addEventListener("input", (e) => {
+    state.syncStartDate = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpOnboardCutoff")?.addEventListener("input", (e) => {
+    state.syncCutoff = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("btnOnboardChrome")?.addEventListener("click", () => void handleLaunchChromeLirmi());
+  document.getElementById("btnOnboardFastSync")?.addEventListener("click", () => void handleFastSyncCdp());
+  document.getElementById("btnOnboardLirmi")?.addEventListener("click", () => void handleSyncViaBrowser());
+  document.getElementById("btnOnboardFolder")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.openPopover = "sync";
+    render();
+  });
+
+  bindFileInput("inpOnboardFile");
+  bindFileInput("inpPopoverFile");
+
+  document.getElementById("txtJsonPaste")?.addEventListener("input", (e) => {
+    state.jsonPasteDraft = (e.target as HTMLTextAreaElement).value;
+  });
+  document.getElementById("btnApplyJsonPaste")?.addEventListener("click", () => {
+    if (state.jsonPasteDraft.trim()) void handleParseJsonText(state.jsonPasteDraft);
+  });
+
+  document.getElementById("inpPopoverOutDir")?.addEventListener("input", (e) => {
+    state.outDirDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpOutDirSalidas")?.addEventListener("input", (e) => {
+    state.outDirDraft = (e.target as HTMLInputElement).value;
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.tab = (btn.dataset.tab as TabKey) || "resumen";
+      state.openPopover = null;
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-go-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.tab = (btn.dataset.goTab as TabKey) || "resumen";
+      state.openPopover = null;
+      render();
+    });
+  });
+
+  // Estudiantes detail view
+  keepFocusInput("inpSearchDetail", (val) => {
+    state.detailSearch = val;
+  });
+  document.querySelectorAll<HTMLElement>("[data-detail-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.detailFilter = (btn.dataset.detailFilter as typeof state.detailFilter) || "all";
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-select-student]").forEach((tr) => {
+    tr.addEventListener("click", () => {
+      const name = tr.dataset.selectStudent || "";
+      state.selectedStudentName = state.selectedStudentName === name ? "" : name;
+      render();
+    });
+  });
+  document.getElementById("btnCloseStudentDetail")?.addEventListener("click", () => {
+    state.selectedStudentName = "";
+    render();
+  });
+  document.getElementById("btnGoStudentAnn")?.addEventListener("click", (e) => {
+    const sName = (e.currentTarget as HTMLElement).dataset.annStudent || "";
+    state.annStudentFilter = sName;
+    state.annKindFilter = "all";
+    state.tab = "anotaciones";
+    render();
+  });
+
+  // Anotaciones view
+  keepFocusInput("inpSearchAnn", (val) => {
+    state.annSearch = val;
+  });
+  document.getElementById("selAnnStudent")?.addEventListener("change", (e) => {
+    state.annStudentFilter = (e.target as HTMLSelectElement).value;
+    render();
+  });
+  document.querySelectorAll<HTMLElement>("[data-ann-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.annKindFilter = (btn.dataset.annFilter as typeof state.annKindFilter) || "all";
+      render();
+    });
+  });
+
+  // Salidas links
+  document.querySelectorAll<HTMLElement>("[data-open-uri]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const uri = btn.dataset.openUri || "";
+      if (!uri) return;
+      try {
+        await app.openLink({ url: uri });
+      } catch (err) {
+        setToast(err instanceof Error ? err.message : String(err), "error");
+        render();
+      }
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-copy-path]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const pathStr = btn.dataset.copyPath || "";
+      try {
+        await navigator.clipboard.writeText(pathStr);
+        setToast("Ruta copiada al portapapeles.", "ok");
+      } catch {
+        setToast(pathStr, "info");
+      }
+      render();
+    });
+  });
+
+  // Nomina (PPT) controls
+  const d = state.draft;
+  if (d) {
+    const bindText = (id: string, key: "course" | "period" | "cutoff") => {
+      document.getElementById(id)?.addEventListener("input", (e) => {
+        d[key] = (e.target as HTMLInputElement).value;
+        state.dirty = true;
+      });
+    };
+    const bindNullableNum = (id: string, key: "classGrade" | "classAttendance" | "positive" | "negative", isInt = false) => {
+      document.getElementById(id)?.addEventListener("input", (e) => {
+        const raw = (e.target as HTMLInputElement).value.trim();
+        if (raw === "") d[key] = null;
+        else {
+          const parsed = isInt ? parseInt(raw, 10) : parseFloat(raw);
+          if (!Number.isNaN(parsed)) d[key] = parsed;
+        }
+        state.dirty = true;
+      });
+    };
+    bindText("inpCourse", "course");
+    bindText("inpPeriod", "period");
+    bindText("inpCutoff", "cutoff");
+    bindNullableNum("inpClassGrade", "classGrade");
+    bindNullableNum("inpClassAtt", "classAttendance");
+    bindNullableNum("inpPos", "positive", true);
+    bindNullableNum("inpNeg", "negative", true);
+
+    keepFocusInput("inpSearchStudent", (val) => {
+      state.search = val;
+    });
+    document.getElementById("btnAddStudent")?.addEventListener("click", () => {
+      d.students.push({ name: "Nuevo estudiante", grade: null, attendance: null });
+      state.dirty = true;
+      render();
+    });
+    document.getElementById("btnSaveDraft")?.addEventListener("click", () => void handleSaveDraft());
+
+    document.querySelectorAll<HTMLElement>("[data-student-row]").forEach((tr) => {
+      const idx = Number(tr.dataset.studentRow);
+      tr.querySelectorAll<HTMLInputElement>("[data-st-field]").forEach((inp) => {
+        inp.addEventListener("input", () => {
+          const field = inp.dataset.stField as "name" | "grade" | "attendance";
+          if (field === "name") {
+            d.students[idx].name = inp.value;
+          } else {
+            const val = inp.value.trim();
+            d.students[idx][field] = val === "" ? null : Number(val);
+          }
+          state.dirty = true;
+        });
+      });
+    });
+    document.querySelectorAll<HTMLElement>("[data-del-student]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.delStudent);
+        d.students.splice(idx, 1);
+        state.dirty = true;
+        render();
+      });
+    });
+  }
+}
+
+document.addEventListener("click", (e) => {
+  if (!state.openPopover) return;
+  const target = e.target as Node;
+  const map = {
+    sync: ["syncPopover", "btnSyncPrimary", "btnSyncMenu"],
+    load: ["loadPopover", "btnToggleLoad"],
+    files: ["filesPopover", "btnToggleFiles"],
+  };
+  const ids = map[state.openPopover];
+  const pop = document.getElementById(ids[0]);
+  const hitTrigger = ids.slice(1).some((id) => document.getElementById(id)?.contains(target));
+  if (pop && !pop.contains(target) && !hitTrigger) {
+    state.openPopover = null;
+    render();
+  }
+});
+
+app.ontoolinput = () => {
+  render();
+};
+app.ontoolresult = () => {
+  void refreshDashboard();
+};
+app.ontoolcancelled = () => {
+  state.busy = false;
+  setToast("Operación cancelada.", "info");
+  render();
+};
+app.onhostcontextchanged = (ctx) => {
+  applyTheme(ctx.theme);
+  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+};
+
+async function init(): Promise<void> {
+  render();
+  await app.connect();
+  state.caps = (app.getHostCapabilities() as Record<string, unknown>) || {};
+  const ctx = app.getHostContext();
+  applyTheme(ctx?.theme);
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  await refreshDashboard();
+}
+
+init().catch((err) => {
+  const root = document.getElementById("app");
+  if (root) {
+    root.innerHTML = `<div class="fp-shell"><div class="fp-panel">Error iniciando Centro Jefatura: ${esc(err)}</div></div>`;
+  }
+});

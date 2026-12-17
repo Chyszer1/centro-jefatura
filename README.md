@@ -1,0 +1,15 @@
+# Centro Jefatura · Colegio Santa María
+
+Plugin independiente y aplicación de escritorio Windows (`.vbs` sin pantalla negra) para gestionar en un solo lugar los indicadores de tu jefatura desde Lirmi (**notas por asignatura, asistencia acumulada, anotaciones positivas/negativas/observaciones/entrevistas, atrasos y riesgo de repitencia**) y generar las dos presentaciones institucionales (**Equipo Interno** y **Familias y Apoderados**).
+
+## Qué incluye
+
+- **App de escritorio sin pantalla negra (`Centro_Jefatura.vbs`) + servidor local (`server/local_web_server.py`)**: ventana dedicada de Chrome/Edge con ícono del Colegio Santa María, acceso directo de escritorio y puerto local independiente (`8865–8885`).
+- **Sincronización rápida estilo Centro Lirmi (`Abrir_Chrome_Lirmi.vbs` + `server/jefatura_cdp_sync.py`)**: descarga en paralelo en solo lectura las planillas oficiales de calificaciones, asistencia, registros/anotaciones, atrasos y riesgo de repitencia desde tu sesión abierta de Lirmi.
+- **Panel interactivo (`ui/app.html`)**:
+  - **Resumen**: promedios, asistencia, convivencia, atrasos, alertas de repitencia y mapa de diapositivas.
+  - **Estudiantes**: vista integral por alumno con desglose de **notas por asignatura** e historial individual.
+  - **Anotaciones**: bitácora filtrable por estudiante, tipo (`Positiva`, `Negativa`, `Observación`, `Entrevista`) y texto.
+  - **Atrasos y Riesgo**: detalle de atrasos, justificaciones, tiempo acumulado y alertas tempranas.
+  - **Rankings, Nómina (PPT) y Salidas**: top 10 con empates, editor y generación de `jefatura-interno.pptx` y `jefatura-apoderados.pptx` (`scripts/generar.cjs` con `pptxgenjs@4.0.1`).
+- **Skill `lirmi-jefatura-ppt` y reglas (`rules/AGENTS.md`)**: resguardo de privacidad estudiantil, almacenamiento local privado en `%USERPROFILE%\.gemini\antigravity\plugin_data\lirmi-jefatura-ppt\` y operación en solo lectura en Lirmi.

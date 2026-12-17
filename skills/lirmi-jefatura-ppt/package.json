@@ -1,0 +1,9 @@
+{
+  "name": "lirmi-jefatura-ppt-generator",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Generador de PowerPoint institucionales de jefatura (Colegio Santa María)",
+  "dependencies": {
+    "pptxgenjs": "4.0.1"
+  }
+}
