@@ -203,6 +203,7 @@ interface ExportReadiness {
   can_export_clean: boolean;
   has_blocking: boolean;
   has_critical: boolean;
+  unoverridable_critical?: boolean;
   blocking: string[];
   critical: string[];
   warnings: string[];
@@ -283,7 +284,12 @@ interface HistorySnapshotItem {
   start_date: string;
   extracted_at: string;
   content_hash: string;
+  hash_version?: number;
+  revision_of_snapshot_id?: number | null;
+  revision_no?: number;
+  is_latest_revision?: boolean;
   is_partial: boolean;
+  archived?: boolean;
   is_meeting_ref: boolean;
   meeting_label: string;
   source_label: string;
@@ -483,6 +489,41 @@ interface AgendaItem {
   status: string;
 }
 
+interface DimensionRefItem {
+  snapshot_id: number;
+  cutoff: string;
+  period: string;
+  source_label: string;
+  is_partial: boolean;
+}
+
+interface AmbiguousEventItem {
+  id: number;
+  snapshot_id: number;
+  course: string;
+  period: string;
+  cutoff: string;
+  student_name: string;
+  link_status: string;
+  event_kind: string;
+  event_date: string;
+  title: string;
+  detail: string;
+  candidates: { id: number; student_key: string; canonical_name: string; n_lista: number | null }[];
+}
+
+interface StorageSummaryData {
+  db_kb: number;
+  downloads_kb: number;
+  downloads_count: number;
+  backups_kb: number;
+  backups_count: number;
+  courses: { id: number; course_name: string; school_year: number; archived: number; snap_count: number; enr_count: number }[];
+  years: { school_year: number; course_count: number; snap_count: number; all_archived: number }[];
+  exports: { name: string; path: string; size_kb: number; modified: string }[];
+  backups: DbBackupItem[];
+}
+
 interface ActiveJefaturaData {
   overdue: AgendaItem[];
   agenda_upcoming: AgendaItem[];
@@ -493,6 +534,11 @@ interface ActiveJefaturaData {
   recent_improvements: { student_key: string; name: string; grade_delta: number | null; att_delta: number | null }[];
   recent_drops: { student_key: string; name: string; grade_delta: number | null; att_delta: number | null }[];
   rules: AlertRuleConfig[];
+  dimension_references?: {
+    latest_integral: HistorySnapshotItem | null;
+    dimensions: Record<string, DimensionRefItem | null>;
+  };
+  ambiguous_events?: AmbiguousEventItem[];
 }
 
 interface StudentSearchHit {
@@ -532,6 +578,7 @@ interface DashboardPayload {
   report_versions?: ReportVersionItem[];
   db_backups?: DbBackupItem[];
   active_jefatura?: ActiveJefaturaData;
+  storage_summary?: StorageSummaryData;
   current_snapshot_id?: number | null;
   target_dir?: string;
   sync_status?: string;
@@ -603,7 +650,12 @@ const state: {
   openPopover: "sync" | "load" | "files" | "update" | null;
   activeModal: "pre_export" | "config" | "clear" | "dossier" | null;
   allowCriticalExport: boolean;
+  anonymousExport: boolean;
+  privacyMode: "privado" | "reunion" | "anonimo";
   projectorMode: boolean;
+  rectifyTargets: Record<number, string>;
+  rectifyReasons: Record<number, string>;
+  adminPending: { action: string; targetId: string; targetYear?: number; preview: string } | null;
   locked: boolean;
   showReconcil: boolean;
   dossier: StudentDossier | null;
@@ -674,7 +726,12 @@ const state: {
   openPopover: null,
   activeModal: null,
   allowCriticalExport: false,
+  anonymousExport: false,
+  privacyMode: "privado",
   projectorMode: false,
+  rectifyTargets: {},
+  rectifyReasons: {},
+  adminPending: null,
   locked: false,
   showReconcil: false,
   dossier: null,
@@ -1129,9 +1186,90 @@ async function handleOpenDossier(studentKey: string, studentName: string, course
   render();
 }
 
+function resetCourseViewState(): void {
+  state.dossier = null;
+  if (state.activeModal === "dossier") state.activeModal = null;
+  state.selectedStudentName = "";
+  state.globalSearch = "";
+  state.globalSearchHits = [];
+  state.comparison = null;
+  state.compareAId = "";
+  state.compareBId = "";
+  state.annStudentFilter = "";
+  state.detailSearch = "";
+  state.attSearch = "";
+}
+
+function setPrivacyMode(mode: "privado" | "reunion" | "anonimo"): void {
+  state.privacyMode = mode;
+  state.projectorMode = mode !== "privado";
+  if (mode !== "privado") {
+    state.dossier = null;
+    if (state.activeModal === "dossier") state.activeModal = null;
+    state.selectedStudentName = "";
+    state.globalSearchHits = [];
+    state.openPopover = null;
+  }
+}
+
+async function handleRectifyEventLink(eventId: number): Promise<void> {
+  const sk = state.rectifyTargets[eventId] || "";
+  const reason = (state.rectifyReasons[eventId] || "").trim();
+  if (!sk || !reason) {
+    setToast("Selecciona el estudiante correcto e indica el motivo de rectificación.", "error");
+    render();
+    return;
+  }
+  const res = await callServer<DashboardPayload>("rectify_event_link", {
+    event_id: eventId,
+    student_key: sk,
+    reason,
+  });
+  if (res) {
+    delete state.rectifyTargets[eventId];
+    delete state.rectifyReasons[eventId];
+    syncDash(res);
+    setToast("Vínculo de evento rectificado con trazabilidad.", "ok");
+  }
+  render();
+}
+
+async function handleAdminPreview(action: string, targetId: string, targetYear?: number): Promise<void> {
+  const res = await callServer<DashboardPayload & { admin_result?: { message?: string } }>("admin_manage_storage", {
+    action,
+    target_id: targetId,
+    target_year: targetYear ?? null,
+    out_dir: state.outDirDraft || "",
+    dry_run: true,
+  });
+  if (res?.admin_result?.message) {
+    state.adminPending = { action, targetId, targetYear, preview: res.admin_result.message };
+  }
+  render();
+}
+
+async function handleAdminConfirm(): Promise<void> {
+  if (!state.adminPending) return;
+  const { action, targetId, targetYear } = state.adminPending;
+  const res = await callServer<DashboardPayload & { admin_result?: { message?: string } }>("admin_manage_storage", {
+    action,
+    target_id: targetId,
+    target_year: targetYear ?? null,
+    out_dir: state.outDirDraft || "",
+    dry_run: false,
+  });
+  if (res) {
+    state.adminPending = null;
+    syncDash(res);
+    setToast(res.admin_result?.message || "Operación administrativa ejecutada.", "ok");
+  }
+  render();
+}
+
 async function handleLoadHistorySnapshot(snapshotId: number): Promise<void> {
   const res = await callServer<DashboardPayload>("load_history_snapshot", { snapshot_id: snapshotId });
   if (res) {
+    resetCourseViewState();
     state.dirty = false;
     syncDash(res);
     state.tab = "resumen";
@@ -1414,11 +1552,12 @@ async function openPreExportReview(): Promise<void> {
   }
   state.openPopover = null;
   state.allowCriticalExport = false;
+  state.anonymousExport = state.privacyMode === "anonimo";
   state.activeModal = "pre_export";
   render();
 }
 
-async function handleGeneratePpts(allowCritical = false): Promise<void> {
+async function handleGeneratePpts(allowCritical = false, anonymous = false): Promise<void> {
   if (state.dirty && state.draft) {
     const saved = await callServer<DashboardPayload>("save_jefatura_draft", {
       report: state.draft,
@@ -1432,6 +1571,7 @@ async function handleGeneratePpts(allowCritical = false): Promise<void> {
     out_dir: state.outDirDraft || "",
     create_subfolder: true,
     allow_critical: allowCritical,
+    anonymous,
   });
   if (res) {
     syncDash(res);
@@ -1725,6 +1865,15 @@ function renderSyncMetaBanner(): string {
                 </div>
               </div>
               ${warns.length ? `<ul>${warns.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}
+              ${(() => {
+                const refs = dash?.active_jefatura?.dimension_references;
+                if (!refs || (!meta?.is_partial && refs.latest_integral)) return "";
+                const li = refs.latest_integral;
+                const d = refs.dimensions || {};
+                const fmtD = (lbl: string, x: DimensionRefItem | null | undefined) =>
+                  `${lbl}: ${x ? `${esc(x.cutoff)} (#${x.snapshot_id})` : "Sin referencia"}`;
+                return `<div class="fp-sub" style="margin-top:6px"><strong>Referencias válidas por dimensión:</strong> Último corte integral: ${li ? `${esc(li.cutoff)} (#${li.id})` : "Ninguno"} · ${fmtD("Notas", d.grades)} · ${fmtD("Asistencia", d.attendance)} · ${fmtD("Anotaciones", d.annotations)} · ${fmtD("Atrasos", d.tardies)}</div>`;
+              })()}
               ${
                 state.showReconcil && reconcil
                   ? `<div class="fp-table-wrap" style="margin-top:8px;max-height:240px">
@@ -2511,6 +2660,9 @@ function renderRankingTable(title: string, rows: RankingRow[], isPercent: boolea
 }
 
 function renderRankings(st: StatsData): string {
+  if (state.privacyMode === "anonimo") {
+    return `<section class="fp-panel"><h2 class="fp-panel-title">Modo Anónimo activo</h2><div class="fp-sub">Los rankings nominales y nombres de estudiantes están ocultos en el Modo Anónimo.</div></section>`;
+  }
   return `
     <div class="fp-grid-2">
       ${renderRankingTable("Primeros lugares en notas", st.top_grade, false)}
@@ -2648,6 +2800,7 @@ function renderHistorialTab(dash: DashboardPayload): string {
                           <td class="fp-right fp-num">${s.classAttendance === null ? "—" : esc(fmtNum(s.classAttendance, 1)) + "%"}</td>
                           <td class="fp-center">
                             ${s.id === curId ? `<span class="fp-badge fp-badge-obs">En pantalla</span>` : ""}
+                            ${(s.revision_no ?? 1) > 1 ? `<span class="fp-badge fp-badge-risk">Rev. ${s.revision_no}</span>` : s.is_latest_revision === false ? `<span class="fp-badge fp-badge-obs">Original</span>` : ""}
                             ${s.is_partial ? `<span class="fp-badge fp-badge-amb">Parcial</span>` : `<span class="fp-badge fp-badge-pos">Completo</span>`}
                             ${s.is_meeting_ref ? `<span class="fp-badge fp-badge-ent">${esc(s.meeting_label || "Reunión")}</span>` : ""}
                           </td>
@@ -2655,6 +2808,7 @@ function renderHistorialTab(dash: DashboardPayload): string {
                             <div class="fp-controls">
                               <button type="button" class="fp-btn fp-btn-ghost" data-load-snapshot="${s.id}">Cargar</button>
                               <button type="button" class="fp-btn fp-btn-ghost" data-toggle-meeting="${s.id}" data-meeting-cur="${s.is_meeting_ref ? "1" : "0"}">${s.is_meeting_ref ? "Quitar reunión" : "Ref. reunión"}</button>
+                              <button type="button" class="fp-btn fp-btn-ghost" data-admin-action="delete_snapshot" data-admin-id="${s.id}">Eliminar</button>
                             </div>
                           </td>
                         </tr>`)
@@ -2773,6 +2927,58 @@ function renderHistorialTab(dash: DashboardPayload): string {
           }
         </div>
       </section>
+      ${
+        dash.storage_summary
+          ? `<section class="fp-panel fp-stack" id="panelStorageAdmin">
+              <div class="fp-chart-head">
+                <div>
+                  <h2 class="fp-panel-title" style="margin:0">Administración y Almacenamiento Local</h2>
+                  <div class="fp-sub">Base SQLite: ${esc(dash.storage_summary.db_kb)} KB · Descargas temp: ${esc(dash.storage_summary.downloads_kb)} KB (${dash.storage_summary.downloads_count}) · Respaldos: ${esc(dash.storage_summary.backups_kb)} KB (${dash.storage_summary.backups_count}). Tus borradores y PPTX editados no se borran al limpiar sesión.</div>
+                </div>
+              </div>
+              ${
+                state.adminPending
+                  ? `<div class="fp-warn-banner">
+                      <div><strong>Confirmar acción:</strong> ${esc(state.adminPending.preview)}</div>
+                      <div class="fp-toolbar" style="margin-top:6px">
+                        <button type="button" id="btnConfirmAdminAction" class="fp-btn fp-btn-primary">Confirmar</button>
+                        <button type="button" id="btnCancelAdminAction" class="fp-btn">Cancelar</button>
+                      </div>
+                    </div>`
+                  : ""
+              }
+              <div class="fp-grid-2">
+                <div class="fp-stack">
+                  <div class="fp-stat-lbl">Años y Cursos en SQLite</div>
+                  ${(dash.storage_summary.years || [])
+                    .map(
+                      (y) => `
+                        <div class="fp-file-row">
+                          <span><strong>Año ${y.school_year}</strong> · ${y.course_count} curso(s) · ${y.snap_count} corte(s) ${y.all_archived ? "(Archivado)" : ""}</span>
+                          <div class="fp-controls">
+                            ${!y.all_archived ? `<button type="button" class="fp-btn fp-btn-ghost" data-admin-action="archive_year" data-admin-id="${y.school_year}" data-admin-year="${y.school_year}">Archivar año</button>` : ""}
+                            <button type="button" class="fp-btn fp-btn-ghost" data-admin-action="delete_year" data-admin-id="${y.school_year}" data-admin-year="${y.school_year}">Eliminar año</button>
+                          </div>
+                        </div>`
+                    )
+                    .join("")}
+                </div>
+                <div class="fp-stack">
+                  <div class="fp-stat-lbl">Cursos individuales</div>
+                  ${(dash.storage_summary.courses || [])
+                    .map(
+                      (c) => `
+                        <div class="fp-file-row">
+                          <span><strong>${esc(c.course_name)}</strong> (${c.school_year}) · ${c.snap_count} corte(s)</span>
+                          <button type="button" class="fp-btn fp-btn-ghost" data-admin-action="delete_course" data-admin-id="${c.id}">Eliminar curso</button>
+                        </div>`
+                    )
+                    .join("")}
+                </div>
+              </div>
+            </section>`
+          : ""
+      }
     </div>
   `;
 }
@@ -2976,6 +3182,40 @@ function renderMiJefaturaHoyTab(dash: DashboardPayload): string {
               : `<div class="fp-muted">Sin alertas locales en este filtro.</div>`
           }
         </div>
+        ${
+          (act.ambiguous_events || []).length
+            ? `<div class="fp-warn-banner" style="margin-top:8px">
+                <strong>Vínculos ambiguos o pendientes de conciliación manual (${(act.ambiguous_events || []).length})</strong>
+                <div class="fp-sub">Homónimos o eventos sin RUN no se asignan automáticamente. Rectifica aquí con motivo auditable:</div>
+                <div class="fp-rec-list" style="margin-top:6px">
+                  ${(act.ambiguous_events || [])
+                    .map(
+                      (ev) => `
+                        <div class="fp-rec-card">
+                          <div class="fp-rec-head">
+                            <strong>${esc(ev.student_name)}</strong>
+                            <span class="fp-rec-meta">${esc(ev.event_date)} · ${esc(ev.event_kind)} · ${esc(ev.title)}</span>
+                          </div>
+                          <div class="fp-toolbar" style="margin-top:6px">
+                            <select class="fp-select" data-rectify-sel="${ev.id}">
+                              <option value="">-- Elegir estudiante --</option>
+                              ${ev.candidates
+                                .map(
+                                  (c) =>
+                                    `<option value="${esc(c.student_key)}" ${state.rectifyTargets[ev.id] === c.student_key ? "selected" : ""}>${c.n_lista ? `#${c.n_lista} ` : ""}${esc(c.canonical_name)} (${esc(c.student_key)})</option>`
+                                )
+                                .join("")}
+                            </select>
+                            <input type="text" class="fp-input" style="flex:1" data-rectify-reason="${ev.id}" placeholder="Motivo de verificación..." value="${esc(state.rectifyReasons[ev.id] || "")}" />
+                            <button type="button" class="fp-btn fp-btn-primary" data-rectify-go="${ev.id}">Vincular</button>
+                          </div>
+                        </div>`
+                    )
+                    .join("")}
+                </div>
+              </div>`
+            : ""
+        }
       </section>`;
   } else if (state.hoySubTab === "seguimiento") {
     bodyHtml = `
@@ -3258,9 +3498,10 @@ function renderModals(dash: DashboardPayload | null, rep: ReportData | null): st
     const rd = dash.export_readiness;
     const blocking = rd?.blocking || [];
     const critical = rd?.critical || [];
+    const unoverridable = Boolean(rd?.unoverridable_critical);
     const warnings = rd?.warnings || [];
     const diffs = rd?.draft_diffs || [];
-    const canProceed = !blocking.length && (!critical.length || state.allowCriticalExport);
+    const canProceed = !blocking.length && !unoverridable && (!critical.length || state.allowCriticalExport);
 
     return `
       <div class="fp-modal-backdrop" id="fpModalBackdrop">
@@ -3270,9 +3511,13 @@ function renderModals(dash: DashboardPayload | null, rep: ReportData | null): st
             <button type="button" id="btnCloseModal" class="fp-btn fp-btn-ghost">Cerrar</button>
           </div>
           <div class="fp-rec-card">
-            <div><strong>Destinatarios:</strong> <code>jefatura-interno.pptx</code> (equipo interno) y <code>jefatura-apoderados.pptx</code> (familias)</div>
+            <div><strong>Destinatarios:</strong> ${state.anonymousExport ? `<code>jefatura-anonima.pptx</code> (solo agregados, cero nombres)` : `<code>jefatura-interno.pptx</code> (equipo interno) y <code>jefatura-apoderados.pptx</code> (familias)`}</div>
             <div><strong>Curso y período:</strong> ${esc(rep.course)} · ${esc(rep.period)} · Corte ${esc(rep.cutoff)}</div>
             <div><strong>Nómina:</strong> ${rep.students.length} estudiante(s) · Origen: ${esc(dash.source_label)}</div>
+            <label style="display:flex;align-items:center;gap:6px;margin-top:8px;font-weight:600">
+              <input type="checkbox" id="chkAnonymousExport" ${state.anonymousExport ? "checked" : ""} />
+              Exportar versión anónima (cero nombres e identificadores en la presentación)
+            </label>
           </div>
           ${
             diffs.length
@@ -3289,10 +3534,14 @@ function renderModals(dash: DashboardPayload | null, rep: ReportData | null): st
               ? `<div class="fp-warn-critical">
                   <strong>Discrepancia crítica detectada:</strong>
                   <ul>${critical.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>
-                  <label style="display:flex;align-items:center;gap:6px;margin-top:8px;font-weight:650">
-                    <input type="checkbox" id="chkAllowCriticalExport" ${state.allowCriticalExport ? "checked" : ""} />
-                    Confirmo que revisé los datos y quiero exportar como borrador explícito
-                  </label>
+                  ${
+                    unoverridable
+                      ? `<div class="fp-sub" style="margin-top:6px"><strong>Exportación bloqueada:</strong> No se permite exportar datos de otro curso, año o período incluso como borrador.</div>`
+                      : `<label style="display:flex;align-items:center;gap:6px;margin-top:8px;font-weight:650">
+                          <input type="checkbox" id="chkAllowCriticalExport" ${state.allowCriticalExport ? "checked" : ""} />
+                          Confirmo que revisé los datos y quiero exportar como borrador explícito
+                        </label>`
+                  }
                 </div>`
               : ""
           }
@@ -3807,7 +4056,10 @@ function render(): void {
         </div>`
       : "";
 
-  const projPrivateTabs: TabKey[] = ["hoy", "estudiantes", "anotaciones", "atrasos", "historial", "nomina"];
+  const projPrivateTabs: TabKey[] =
+    state.privacyMode === "anonimo"
+      ? ["hoy", "estudiantes", "anotaciones", "atrasos", "historial", "nomina", "rankings"]
+      : ["hoy", "estudiantes", "anotaciones", "atrasos", "historial", "nomina"];
   if (state.projectorMode && projPrivateTabs.includes(state.tab)) {
     state.tab = "resumen";
   }
@@ -3822,8 +4074,12 @@ function render(): void {
     if (state.projectorMode) {
       mainHtml += `
         <div class="fp-projector-bar">
-          <span>Modo Proyector activo: las fichas individuales, anotaciones y atrasos nominales están ocultos para reunión.</span>
-          <button type="button" id="btnExitProjector" class="fp-btn fp-btn-ghost">Salir de Proyector</button>
+          <span>${
+            state.privacyMode === "anonimo"
+              ? "Modo Anónimo activo: cero nombres, rankings nominales ni fichas visibles en pantalla."
+              : "Modo Reunión (Proyector) activo: fichas individuales, anotaciones y atrasos nominales ocultos."
+          }</span>
+          <button type="button" id="btnExitProjector" class="fp-btn fp-btn-ghost">Volver a modo Privado</button>
         </div>`;
     }
     if (state.tab === "resumen") mainHtml += renderResumen(rep, st, details);
@@ -3886,7 +4142,8 @@ function render(): void {
             ${filesPopover}
           </div>
           <button type="button" id="btnTopGenerate" class="fp-btn" ${!rep || state.busy ? "disabled" : ""}>${ICONS.ppt} PPTX</button>
-          <button type="button" id="btnToggleProjector" class="fp-btn ${state.projectorMode ? "fp-btn-primary" : "fp-btn-ghost"}" title="Ocultar casos individuales para proyectar en reunión">Proyector</button>
+          <button type="button" id="btnToggleProjector" class="fp-btn ${state.privacyMode === "reunion" ? "fp-btn-primary" : "fp-btn-ghost"}" title="Modo Reunión: oculta fichas e incidencias individuales">Proyector</button>
+          <button type="button" id="btnToggleAnonymous" class="fp-btn ${state.privacyMode === "anonimo" ? "fp-btn-primary" : "fp-btn-ghost"}" title="Modo Anónimo: solo indicadores agregados, cero nombres">Anónimo</button>
           <button type="button" id="btnOpenConfigModal" class="fp-btn fp-btn-ghost" title="Configuración institucional y calendario escolar">Ajustes</button>
           <div class="fp-popover-anchor">
             <button type="button" id="btnToggleUpdate" class="fp-btn fp-btn-ghost" title="Buscar actualizaciones">v${esc(curVer)}${upd?.update_available ? " ●" : ""}</button>
@@ -4005,11 +4262,15 @@ function bindEvents(): void {
     applyTheme(state.darkMode ? "light" : "dark");
   });
   document.getElementById("btnToggleProjector")?.addEventListener("click", () => {
-    state.projectorMode = !state.projectorMode;
+    setPrivacyMode(state.privacyMode === "reunion" ? "privado" : "reunion");
+    render();
+  });
+  document.getElementById("btnToggleAnonymous")?.addEventListener("click", () => {
+    setPrivacyMode(state.privacyMode === "anonimo" ? "privado" : "anonimo");
     render();
   });
   document.getElementById("btnExitProjector")?.addEventListener("click", () => {
-    state.projectorMode = false;
+    setPrivacyMode("privado");
     render();
   });
   document.getElementById("btnOpenConfigModal")?.addEventListener("click", () => {
@@ -4060,8 +4321,12 @@ function bindEvents(): void {
     state.allowCriticalExport = (e.target as HTMLInputElement).checked;
     render();
   });
+  document.getElementById("chkAnonymousExport")?.addEventListener("change", (e) => {
+    state.anonymousExport = (e.target as HTMLInputElement).checked;
+    render();
+  });
   document.getElementById("btnConfirmGeneratePpts")?.addEventListener("click", () => {
-    void handleGeneratePpts(state.allowCriticalExport);
+    void handleGeneratePpts(state.allowCriticalExport, state.anonymousExport);
   });
   document.getElementById("inpCfgSchoolName")?.addEventListener("input", (e) => {
     state.cfgSchoolName = (e.target as HTMLInputElement).value;
@@ -4095,6 +4360,7 @@ function bindEvents(): void {
   // Sync popover controls
   document.getElementById("selSyncCourse")?.addEventListener("change", (e) => {
     state.syncCourse = (e.target as HTMLSelectElement).value;
+    resetCourseViewState();
   });
   document.getElementById("selSyncPeriod")?.addEventListener("change", (e) => {
     state.syncPeriod = (e.target as HTMLSelectElement).value;
@@ -4123,6 +4389,7 @@ function bindEvents(): void {
   // Onboarding controls
   document.getElementById("selOnboardCourse")?.addEventListener("change", (e) => {
     state.syncCourse = (e.target as HTMLSelectElement).value;
+    resetCourseViewState();
   });
   document.getElementById("selOnboardPeriod")?.addEventListener("change", (e) => {
     state.syncPeriod = (e.target as HTMLSelectElement).value;
@@ -4446,6 +4713,39 @@ function bindEvents(): void {
     state.rfReason = (e.target as HTMLInputElement).value;
   });
   document.getElementById("btnHoySaveReferral")?.addEventListener("click", () => void handleSaveStudentReferral());
+
+  // Phase 3.1: Rectify ambiguous links & Storage Admin handlers
+  document.querySelectorAll<HTMLSelectElement>("[data-rectify-sel]").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      const eid = Number(sel.dataset.rectifySel);
+      if (eid) state.rectifyTargets[eid] = sel.value;
+    });
+  });
+  document.querySelectorAll<HTMLInputElement>("[data-rectify-reason]").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const eid = Number(inp.dataset.rectifyReason);
+      if (eid) state.rectifyReasons[eid] = inp.value;
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-rectify-go]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const eid = Number(btn.dataset.rectifyGo);
+      if (eid) void handleRectifyEventLink(eid);
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-admin-action]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const act = btn.dataset.adminAction || "";
+      const id = btn.dataset.adminId || "";
+      const yr = btn.dataset.adminYear ? Number(btn.dataset.adminYear) : undefined;
+      if (act && id) void handleAdminPreview(act, id, yr);
+    });
+  });
+  document.getElementById("btnConfirmAdminAction")?.addEventListener("click", () => void handleAdminConfirm());
+  document.getElementById("btnCancelAdminAction")?.addEventListener("click", () => {
+    state.adminPending = null;
+    render();
+  });
 
   // Salidas links
   document.querySelectorAll<HTMLElement>("[data-open-uri]").forEach((btn) => {

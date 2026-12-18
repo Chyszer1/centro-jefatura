@@ -126,6 +126,8 @@ TOOL_REGISTRY = {
         "search_history_students",
         "backup_history_db",
         "restore_history_db",
+        "rectify_event_link",
+        "admin_manage_storage",
         "save_alert_rules",
         "update_alert_status",
         "save_student_interview",
@@ -301,11 +303,23 @@ def build_host_html(token: str) -> str:
 
 class JefaturaWebServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = False
 
     def __init__(self, server_address: tuple[str, int], handler_cls: type[BaseHTTPRequestHandler], state: dict[str, Any]):
         self.app_state = state
         super().__init__(server_address, handler_cls)
+
+    def server_bind(self) -> None:
+        if os.name == "nt":
+            import socket
+
+            so_excl = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if so_excl is not None:
+                try:
+                    self.socket.setsockopt(socket.SOL_SOCKET, so_excl, 1)
+                except OSError:
+                    pass
+        super().server_bind()
 
 
 class JefaturaRequestHandler(BaseHTTPRequestHandler):
@@ -459,7 +473,7 @@ def bind_server(state: dict[str, Any], port_start: int, port_end: int) -> Jefatu
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parse_args(argv)
+    args = _ARGS if argv is None else _parse_args(argv)
     runtime_state_path = DATA_DIR / "centro_jefatura_runtime.json"
     log_path = DATA_DIR / "centro_jefatura_web.log"
     logger = setup_logger(log_path)

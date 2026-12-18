@@ -76,16 +76,16 @@ function top(rows, k) {
     .filter((x) => x.rank <= 10);
 }
 
-async function make(d, internal, file) {
+async function make(d, internal, file, anonymous = false) {
   const p = new PPT();
   p.layout = 'LAYOUT_WIDE';
   p.author = 'Colegio Santa María';
   p.subject = 'Resumen de jefatura';
-  p.title = 'Informe de jefatura';
+  p.title = anonymous ? 'Informe anónimo de jefatura' : 'Informe de jefatura';
   p.company = 'Colegio Santa María';
   p.theme = { headFontFace: 'Aptos Display', bodyFontFace: 'Aptos', lang: 'es-CL' };
 
-  const audience = internal ? 'Equipo interno' : 'Familias y apoderados';
+  const audience = anonymous ? 'Vista anónima (solo agregados)' : internal ? 'Equipo interno' : 'Familias y apoderados';
   const containLogo = getContainBox(LOGO_PATH, 12.08, 0.17, 0.70, 0.70);
   const footerText = `${d.course}   ·   ${d.period}   ·   Corte: ${d.cutoff}`;
 
@@ -203,46 +203,79 @@ async function make(d, internal, file) {
   stat(s, 0.83, 'Positivas', digits(d.positive), 'Reconocimientos registrados para el curso.');
   stat(s, 7.02, 'Negativas', digits(d.negative), 'Registros que invitan a reforzar los acuerdos de convivencia.');
 
-  // 4-5. Rankings
-  for (const [key, title] of [
-    ['grade', 'Primeros lugares en notas'],
-    ['attendance', 'Primeros lugares en asistencia'],
-  ]) {
-    const rows = top(d.students, key);
-    const pages = Math.max(1, Math.ceil(rows.length / 8));
-    for (let i = 0; i < pages; i++) {
-      s = slide(title + (pages > 1 ? '  ·  ' + (i + 1) + '/' + pages : ''));
-      let y = 2.11;
-      const col = (a, b, c, head) => {
-        for (const [v, x, wd] of [
-          [a, 0.85, 1.5],
-          [b, 2.44, 7.8],
-          [c, 10.38, 2],
-        ]) {
-          txt(s, v, x, y, wd, 0.43, head ? 15 : 19, { bold: head, color: head ? NAVY : INK });
+  // 4-5. Rankings (o distribución agregada en modo anónimo, cero nombres)
+  if (anonymous) {
+    const withGrade = d.students.filter((r) => r.grade !== null);
+    s = slide('Distribución de promedios (modo anónimo)');
+    const gBands = [
+      ['Destacado (6,0 a 7,0)', withGrade.filter((r) => r.grade >= 6.0).length],
+      ['Adecuado / medio (5,0 a 5,9)', withGrade.filter((r) => r.grade >= 5.0 && r.grade < 6.0).length],
+      ['En seguimiento (4,0 a 4,9)', withGrade.filter((r) => r.grade >= 4.0 && r.grade < 5.0).length],
+      ['Descendido (< 4,0)', withGrade.filter((r) => r.grade < 4.0).length],
+      ['Sin registro de promedio', d.students.filter((r) => r.grade === null).length],
+    ];
+    let gy = 2.15;
+    for (const [lbl, cnt] of gBands) {
+      txt(s, lbl, 0.85, gy, 7.6, 0.5, 20, { color: NAVY, bold: true });
+      txt(s, `${cnt} estudiante(s)`, 8.7, gy, 3.5, 0.5, 20, { color: INK });
+      gy += 0.72;
+    }
+
+    const withAtt = d.students.filter((r) => r.attendance !== null);
+    s = slide('Distribución de asistencia (modo anónimo)');
+    const aBands = [
+      ['Óptima (90% o más)', withAtt.filter((r) => r.attendance >= 90).length],
+      ['Preventiva (85% a 89,9%)', withAtt.filter((r) => r.attendance >= 85 && r.attendance < 90).length],
+      ['Bajo mínimo referencial (< 85%)', withAtt.filter((r) => r.attendance < 85).length],
+      ['Sin registro de asistencia', d.students.filter((r) => r.attendance === null).length],
+    ];
+    let ay = 2.25;
+    for (const [lbl, cnt] of aBands) {
+      txt(s, lbl, 0.85, ay, 7.6, 0.5, 20, { color: NAVY, bold: true });
+      txt(s, `${cnt} estudiante(s)`, 8.7, ay, 3.5, 0.5, 20, { color: INK });
+      ay += 0.82;
+    }
+  } else {
+    for (const [key, title] of [
+      ['grade', 'Primeros lugares en notas'],
+      ['attendance', 'Primeros lugares en asistencia'],
+    ]) {
+      const rows = top(d.students, key);
+      const pages = Math.max(1, Math.ceil(rows.length / 8));
+      for (let i = 0; i < pages; i++) {
+        s = slide(title + (pages > 1 ? '  ·  ' + (i + 1) + '/' + pages : ''));
+        let y = 2.11;
+        const col = (a, b, c, head) => {
+          for (const [v, x, wd] of [
+            [a, 0.85, 1.5],
+            [b, 2.44, 7.8],
+            [c, 10.38, 2],
+          ]) {
+            txt(s, v, x, y, wd, 0.43, head ? 15 : 19, { bold: head, color: head ? NAVY : INK });
+          }
+          y += 0.47;
+        };
+        col('PUESTO', 'ESTUDIANTE', key === 'grade' ? 'PROMEDIO' : 'ASISTENCIA', true);
+        for (const r of rows.slice(i * 8, i * 8 + 8)) {
+          col(r.rank + '°', r.name, digits(r.value, 4) + (key === 'attendance' ? ' %' : ''), false);
         }
-        y += 0.47;
-      };
-      col('PUESTO', 'ESTUDIANTE', key === 'grade' ? 'PROMEDIO' : 'ASISTENCIA', true);
-      for (const r of rows.slice(i * 8, i * 8 + 8)) {
-        col(r.rank + '°', r.name, digits(r.value, 4) + (key === 'attendance' ? ' %' : ''), false);
+        if (!rows.length) txt(s, 'Sin valores disponibles para este período.', 0.85, 3, 11, 1, 23);
+        txt(
+          s,
+          'Posiciones compartidas cuando hay empate. Se incluyen todos los empates del décimo lugar.',
+          0.85,
+          6.4,
+          11.78,
+          0.34,
+          13,
+          { color: NAVY }
+        );
       }
-      if (!rows.length) txt(s, 'Sin valores disponibles para este período.', 0.85, 3, 11, 1, 23);
-      txt(
-        s,
-        'Posiciones compartidas cuando hay empate. Se incluyen todos los empates del décimo lugar.',
-        0.85,
-        6.4,
-        11.78,
-        0.34,
-        13,
-        { color: NAVY }
-      );
     }
   }
 
   // 6. Cierre según audiencia
-  if (internal) {
+  if (internal || anonymous) {
     s = slide('Cobertura para revisión pedagógica');
     const n = d.students.length;
     const msg = n === 0 ? 'Sin registros en el listado conciliado.' : 'Estudiantes con dato válido en el listado conciliado.';
@@ -268,25 +301,34 @@ async function make(d, internal, file) {
   await p.writeFile({ fileName: file });
 }
 
-async function run(input, out) {
+async function run(input, out, opts = {}) {
   const d = JSON.parse(fs.readFileSync(input, 'utf8').replace(/^\uFEFF/, ''));
   check(d);
   fs.mkdirSync(out, { recursive: true });
+  if (opts && opts.anonymous) {
+    const anonFile = path.join(out, 'jefatura-anonima.pptx');
+    if (fs.existsSync(anonFile)) throw Error('La salida ya existe. Seleccione una carpeta nueva.');
+    await make(d, false, anonFile, true);
+    return [anonFile];
+  }
   const files = ['jefatura-interno.pptx', 'jefatura-apoderados.pptx'].map((f) => path.join(out, f));
   if (files.some((f) => fs.existsSync(f))) throw Error('La salida ya existe. Seleccione una carpeta nueva.');
-  await make(d, true, files[0]);
-  await make(d, false, files[1]);
+  await make(d, true, files[0], false);
+  await make(d, false, files[1], false);
   return files;
 }
 
 module.exports = { top, check, run };
 
 if (require.main === module) {
-  if (process.argv.length !== 4) {
-    console.error('Uso: node generar.cjs entrada.json carpeta');
+  const argv = process.argv.slice(2);
+  const anonymous = argv.includes('--anonymous');
+  const posArgs = argv.filter((a) => a !== '--anonymous');
+  if (posArgs.length !== 2) {
+    console.error('Uso: node generar.cjs entrada.json carpeta [--anonymous]');
     process.exitCode = 2;
   } else {
-    run(...process.argv.slice(2))
+    run(posArgs[0], posArgs[1], { anonymous })
       .then((f) => console.log(f.join('\n')))
       .catch((e) => {
         console.error(e.message);

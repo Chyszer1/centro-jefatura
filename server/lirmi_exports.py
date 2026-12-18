@@ -50,11 +50,14 @@ def name_token_key(val: Any) -> str:
     return " ".join(tokens)
 
 
-def hash_run(val: Any) -> str:
+def hash_run(val: Any, *, institution_id: Any = None) -> str:
     """Hash Chilean RUN/RUT locally so homonyms disambiguate without storing raw RUNs."""
     cleaned = re.sub(r"[^0-9K]", "", str(val or "").upper())
     if len(cleaned) < 6:
         return ""
+    if institution_id not in (None, "", 0, "0"):
+        salted = f"inst:{institution_id}:{cleaned}".encode("utf-8")
+        return f"ihash:{hashlib.sha256(salted).hexdigest()[:16]}"
     digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:12]
     return f"runh:{digest}"
 
@@ -628,6 +631,7 @@ def parse_detalle_inasistencias_xlsx(path: str, course_name: str = "") -> dict[s
             records.append(
                 {
                     "student": full_name,
+                    "run_hash": r_hash,
                     "date": fec,
                     "motivo": mot or "Sin justificar",
                     "justified_by": jus_by,
@@ -799,6 +803,7 @@ def parse_registros_cursos_xlsx(path: str, course_name: str) -> dict[str, Any]:
                 records.append(
                     {
                         "student": full_name,
+                        "run_hash": r_hash,
                         "date": fecha_raw,
                         "subject": str(r[i_asi] or "").strip() if (i_asi is not None and i_asi < len(r)) else "",
                         "type": tipo_raw or kind,
@@ -1344,6 +1349,7 @@ def build_jefatura_bundle(
             {
                 "n_lista": st.get("n_lista"),
                 "student_key": st_key,
+                "run_hash": st.get("run_hash", ""),
                 "name": sname,
                 "grade": st["grade"],
                 "grade_s1": st.get("grade_s1"),

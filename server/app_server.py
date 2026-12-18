@@ -459,14 +459,17 @@ def _build_export_readiness(state: dict[str, Any], details: dict[str, Any] | Non
     reconcil = (details or {}).get("reconciliation") or {}
     blocking: list[str] = []
     critical: list[str] = []
+    unoverridable_critical = False
     warnings: list[str] = []
 
     if not report.get("students"):
         blocking.append("La nómina no tiene estudiantes registrados.")
     if reconcil.get("course_verified") is False:
         critical.append("El curso de la planilla de calificaciones no coincide con el curso seleccionado.")
+        unoverridable_critical = True
     if reconcil.get("period_verified") is False:
         critical.append("Las columnas de notas (X1/X2/XF) no coinciden con el período seleccionado.")
+        unoverridable_critical = True
     if state.get("details_stale"):
         warnings.append("Se modificó la nómina manualmente respecto al corte conciliado de Lirmi.")
     if state.get("has_manual_edits"):
@@ -481,6 +484,7 @@ def _build_export_readiness(state: dict[str, Any], details: dict[str, Any] | Non
         "can_export_clean": not blocking and not critical and not warnings,
         "has_blocking": bool(blocking),
         "has_critical": bool(critical),
+        "unoverridable_critical": unoverridable_critical,
         "blocking": blocking,
         "critical": critical,
         "warnings": warnings,
@@ -534,6 +538,7 @@ def _dashboard_payload(out_dir: str = "") -> dict[str, Any]:
         "report_versions": report_versions,
         "db_backups": db_backups,
         "active_jefatura": active_jefatura,
+        "storage_summary": history_db.get_storage_summary(DATA_DIR, out_dir=resolved_out),
         "current_snapshot_id": state.get("snapshot_id") if state else None,
         "app_version": version.APP_VERSION,
         "github_repo": updater._resolve_repo(DATA_DIR),
@@ -1079,7 +1084,7 @@ def _slugify_folder(text: str) -> str:
     description="Ejecuta scripts/generar.cjs con los datos validados actuales y crea jefatura-interno.pptx y jefatura-apoderados.pptx en la carpeta destino.",
     meta={"ui": {"visibility": ["model", "app"]}},
 )
-def generate_jefatura_ppts(out_dir: str = "", create_subfolder: bool = True, allow_critical: bool = False) -> CallToolResult:
+def generate_jefatura_ppts(out_dir: str = "", create_subfolder: bool = True, allow_critical: bool = False, anonymous: bool = False) -> CallToolResult:
     state = _load_state()
     if state is None:
         raise ValueError("No hay datos de curso cargados en Centro Jefatura.")
@@ -1088,6 +1093,8 @@ def generate_jefatura_ppts(out_dir: str = "", create_subfolder: bool = True, all
     readiness = _build_export_readiness(state, details)
     if readiness["has_blocking"]:
         raise ValueError("No se puede exportar PPTX: " + " | ".join(readiness["blocking"]))
+    if readiness.get("unoverridable_critical"):
+        raise ValueError("Exportación bloqueada por discrepancia crítica de curso, año o período: " + " | ".join(readiness["critical"]))
     if readiness["has_critical"] and not allow_critical:
         raise ValueError("Exportación bloqueada por discrepancia crítica: " + " | ".join(readiness["critical"]))
 
@@ -1096,7 +1103,8 @@ def generate_jefatura_ppts(out_dir: str = "", create_subfolder: bool = True, all
     _save_settings(out_dir=base_dir)
 
     target_dir = base_dir
-    existing_pair = any(os.path.exists(os.path.join(base_dir, name)) for name in ("jefatura-interno.pptx", "jefatura-apoderados.pptx"))
+    out_names = ("jefatura-anonima.pptx",) if anonymous else ("jefatura-interno.pptx", "jefatura-apoderados.pptx")
+    existing_pair = any(os.path.exists(os.path.join(base_dir, name)) for name in out_names)
     if create_subfolder or existing_pair:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         slug = _slugify_folder(report["course"])[:32]
@@ -1110,8 +1118,11 @@ def generate_jefatura_ppts(out_dir: str = "", create_subfolder: bool = True, all
         tmp_json = os.path.join(tmp_dir, "entrada.json")
         with open(tmp_json, "w", encoding="utf-8") as f:
             json.dump(report, f, ensure_ascii=False)
+        cmd = [node_exe, GENERATOR_SCRIPT, tmp_json, target_dir]
+        if anonymous:
+            cmd.append("--anonymous")
         proc = subprocess.run(
-            [node_exe, GENERATOR_SCRIPT, tmp_json, target_dir],
+            cmd,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1201,12 +1212,20 @@ def mark_meeting_reference(snapshot_id: int, is_ref: bool = True, label: str = "
 
 
 @mcp.tool(name="get_student_dossier", title="Obtener ficha integral histórica del estudiante", meta={"ui": {"visibility": ["app"]}})
-def get_student_dossier(student_key: str = "", student_name: str = "", course_name: str = "") -> CallToolResult:
+def get_student_dossier(
+    student_key: str = "",
+    student_name: str = "",
+    course_name: str = "",
+    school_year: int | None = None,
+    include_cross_year: bool = False,
+) -> CallToolResult:
     dossier = history_db.get_student_dossier(
         DATA_DIR,
         student_key=student_key,
         student_name=student_name,
         course_name=course_name,
+        school_year=school_year,
+        include_cross_year=include_cross_year,
     )
     if not dossier:
         return CallToolResult(
@@ -1243,6 +1262,59 @@ def backup_history_db(reason: str = "manual") -> CallToolResult:
 def restore_history_db(backup_path: str) -> CallToolResult:
     res = history_db.restore_backup(DATA_DIR, backup_path)
     dash = _dashboard_payload()
+    dash["restore_result"] = res
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Base restaurada desde {res['restored_from']} ({res['snapshots_count']} cortes).")],
+        structuredContent=dash,
+    )
+
+
+@mcp.tool(name="rectify_event_link", title="Rectificar vínculo de evento ambiguo", meta={"ui": {"visibility": ["app"]}})
+def rectify_event_link(
+    event_id: int,
+    student_key: str = "",
+    student_id: int | None = None,
+    reason: str = "",
+) -> CallToolResult:
+    res = history_db.rectify_event_link(
+        DATA_DIR,
+        event_id,
+        student_key=student_key,
+        student_id=student_id,
+        reason=reason,
+    )
+    dash = _dashboard_payload()
+    dash["rectify_result"] = res
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Evento #{event_id} vinculado a {res['student_name']}.")],
+        structuredContent=dash,
+    )
+
+
+@mcp.tool(name="admin_manage_storage", title="Administrar cursos, cortes, respaldos y archivos", meta={"ui": {"visibility": ["app"]}})
+def admin_manage_storage(
+    action: str,
+    target_id: str = "",
+    target_year: int | None = None,
+    out_dir: str = "",
+    dry_run: bool = False,
+) -> CallToolResult:
+    settings = _load_settings()
+    resolved_out = os.path.abspath(out_dir.strip() if out_dir and out_dir.strip() else settings.get("out_dir", DEFAULT_OUT_DIR))
+    res = history_db.admin_manage_storage(
+        DATA_DIR,
+        action=action,
+        target_id=target_id,
+        target_year=target_year,
+        out_dir=resolved_out,
+        dry_run=dry_run,
+    )
+    dash = _dashboard_payload(resolved_out)
+    dash["admin_result"] = res
+    return CallToolResult(
+        content=[TextContent(type="text", text=res.get("message", "Operación completada."))],
+        structuredContent=dash,
+    )
     dash["restore_result"] = res
     return CallToolResult(
         content=[TextContent(type="text", text=f"Base restaurada desde {res['restored_from']} ({res['snapshots_count']} cortes).")],

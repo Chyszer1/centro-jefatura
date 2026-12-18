@@ -222,6 +222,12 @@ class TestCentroJefatura(unittest.TestCase):
                         self.assertIn("btnDossierNewInterview", body)
                         self.assertIn("btnDossierNewCommitment", body)
                         self.assertIn("btnDossierNewReferral", body)
+                        self.assertIn("btnToggleAnonymous", body)
+                        self.assertIn("chkAnonymousExport", body)
+                        self.assertIn("panelStorageAdmin", body)
+                        self.assertIn("privacyMode", body)
+                        self.assertIn("unoverridable_critical", body)
+                        self.assertIn("data-rectify-go", body)
                 finally:
                     srv.shutdown()
                     srv.server_close()
@@ -869,6 +875,310 @@ class TestCentroJefatura(unittest.TestCase):
                 app_server.STATE_FILE = old_state
                 app_server.DETAILS_FILE = old_det
                 app_server.SETTINGS_FILE = old_set
+
+    def test_phase31_hash_collisions_and_same_cut_revisions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base_rep = {
+                "course": "6° Básico A",
+                "period": "Primer semestre 2027",
+                "cutoff": "05-04-2027",
+                "classGrade": 5.0,
+                "classAttendance": 90.0,
+                "positive": 1,
+                "negative": 1,
+                "students": [
+                    {"name": "Araya Soto Camila", "grade": 5.0, "attendance": 90.0},
+                    {"name": "Bustos Mora Diego", "grade": 5.0, "attendance": 90.0},
+                ],
+            }
+            det1 = {
+                "start_date": "04-03-2027",
+                "students_detail": [
+                    {"student_key": "runh:aaa", "name": "Araya Soto Camila", "grade": 5.0, "attendance": 90.0, "subjects": {"Lenguaje": 4.0, "Matemática": 6.0}},
+                    {"student_key": "runh:bbb", "name": "Bustos Mora Diego", "grade": 5.0, "attendance": 90.0, "subjects": {"Lenguaje": 5.0, "Matemática": 5.0}},
+                ],
+                "annotations_records": [
+                    {"student": "Araya Soto Camila", "date": "01-04-2027", "kind": "negative", "motivo": "Atraso clase", "detail": "Original"}
+                ],
+                "attendance_summary": {
+                    "absence_records": [{"student": "Araya Soto Camila", "date": "01-04-2027", "motivo": "Sin justificar"}]
+                },
+            }
+            h_base = history_db.compute_snapshot_hash(base_rep, det1)
+
+            # 1) Swap subjects (4.0/6.0 -> 6.0/4.0) keeping average 5.0
+            det_swap = json.loads(json.dumps(det1))
+            det_swap["students_detail"][0]["subjects"] = {"Lenguaje": 6.0, "Matemática": 4.0}
+            self.assertNotEqual(h_base, history_db.compute_snapshot_hash(base_rep, det_swap))
+
+            # 2) Move absence date 01-04 -> 02-04 keeping count=1
+            det_abs = json.loads(json.dumps(det1))
+            det_abs["attendance_summary"]["absence_records"][0]["date"] = "02-04-2027"
+            self.assertNotEqual(h_base, history_db.compute_snapshot_hash(base_rep, det_abs))
+
+            # 3) Change annotation detail keeping same category
+            det_ann = json.loads(json.dumps(det1))
+            det_ann["annotations_records"][0]["detail"] = "Corregido por docente"
+            self.assertNotEqual(h_base, history_db.compute_snapshot_hash(base_rep, det_ann))
+
+            # 4) Reordering rows without changing data MUST yield identical hash
+            rep_reord = json.loads(json.dumps(base_rep))
+            rep_reord["students"] = list(reversed(rep_reord["students"]))
+            det_reord = json.loads(json.dumps(det1))
+            det_reord["students_detail"] = list(reversed(det_reord["students_detail"]))
+            self.assertEqual(h_base, history_db.compute_snapshot_hash(rep_reord, det_reord))
+
+            # 5) Ingesting rev1 then corrected rev2 keeps rev1 immutable, marks rev2 latest, and blocks comparing rev1 vs rev2 as temporal evolution
+            r1 = history_db.ingest_snapshot(tmp, school_name="Colegio Santa María", institution_id=21069, school_year=2027, report=base_rep, details=det1, sync_meta=None, source_label="Cut orig")
+            r_dup = history_db.ingest_snapshot(tmp, school_name="Colegio Santa María", institution_id=21069, school_year=2027, report=rep_reord, details=det_reord, sync_meta=None, source_label="Reordered")
+            self.assertTrue(r_dup["deduplicated"])
+            r2 = history_db.ingest_snapshot(tmp, school_name="Colegio Santa María", institution_id=21069, school_year=2027, report=base_rep, details=det_swap, sync_meta=None, source_label="Cut corr")
+            self.assertFalse(r2["deduplicated"])
+            snaps = history_db.list_snapshots(tmp)
+            self.assertEqual(len(snaps), 2)
+            by_id = {s["id"]: s for s in snaps}
+            self.assertEqual(by_id[r2["snapshot_id"]]["revision_of_snapshot_id"], r1["snapshot_id"])
+            self.assertEqual(by_id[r2["snapshot_id"]]["revision_no"], 2)
+            self.assertTrue(by_id[r2["snapshot_id"]]["is_latest_revision"])
+            self.assertFalse(by_id[r1["snapshot_id"]]["is_latest_revision"])
+            comp = history_db.compare_snapshots(tmp, r1["snapshot_id"], r2["snapshot_id"])
+            self.assertFalse(comp["compatible"])
+            self.assertTrue(comp.get("is_same_cutoff_revision"))
+
+    def test_phase31_out_of_order_chronology_and_partial_dimension_refs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            def _cut(cutoff: str, grade: float, is_partial: bool = False, att: float | None = 90.0):
+                rep = {
+                    "course": "6° Básico A",
+                    "period": "Segundo semestre 2027",
+                    "cutoff": cutoff,
+                    "classGrade": grade,
+                    "classAttendance": att,
+                    "positive": 1,
+                    "negative": 0,
+                    "students": [{"name": "Araya Soto Camila", "grade": grade, "attendance": att}],
+                }
+                det = {
+                    "start_date": "27-07-2027",
+                    "reconciliation": {
+                        "sources": [
+                            {"key": "calificaciones", "label": "Calificaciones", "status": "ok", "rows_read": 1, "unique_students": 1, "matched": 1},
+                            {"key": "asistencia_estudiantes", "label": "Asistencia", "status": ("missing" if att is None else "ok"), "rows_read": (0 if att is None else 1), "unique_students": (0 if att is None else 1), "matched": (0 if att is None else 1)},
+                        ]
+                    },
+                    "students_detail": [
+                        {
+                            "student_key": "runh:aaa",
+                            "name": "Araya Soto Camila",
+                            "grade": grade,
+                            "attendance": att,
+                            "att_status_kind": "source_missing" if att is None else "verified",
+                            "subjects": {"Lenguaje": grade},
+                        }
+                    ],
+                }
+                return rep, det
+
+            # Import November first (5.0), then September (5.9), then October (5.6)
+            rep_nov, det_nov = _cut("15-11-2027", 5.0)
+            sid_nov = history_db.ingest_snapshot(tmp, school_name="Colegio Santa María", institution_id=21069, school_year=2027, report=rep_nov, details=det_nov, sync_meta=None, source_label="Nov")["snapshot_id"]
+
+            rep_sep, det_sep = _cut("15-09-2027", 5.9)
+            sid_sep = history_db.ingest_snapshot(tmp, school_name="Colegio Santa María", institution_id=21069, school_year=2027, report=rep_sep, details=det_sep, sync_meta=None, source_label="Sep")["snapshot_id"]
+
+            # On November vs September, delta is -0.9 (grade_drop alert triggers on Nov). Teacher dismisses it.
+            hoy_mid = history_db.get_mi_jefatura_hoy(tmp, course_name="6° Básico A")
+            drop_nov = next(a for a in hoy_mid["alerts"] if a["rule_key"] == "grade_drop")
+            history_db.update_alert_status(tmp, drop_nov["id"], "dismiss", reason="Evaluado con apoderado")
+
+            # Now import October (15-10-2027, grade 5.6): November's prior chronological cut must become October (not September), AND dismissed alert must NOT auto-reopen
+            rep_oct, det_oct = _cut("15-10-2027", 5.6)
+            sid_oct = history_db.ingest_snapshot(tmp, school_name="Colegio Santa María", institution_id=21069, school_year=2027, report=rep_oct, details=det_oct, sync_meta=None, source_label="Oct")["snapshot_id"]
+
+            snaps = history_db.list_snapshots(tmp)
+            self.assertEqual([s["cutoff"] for s in snaps], ["15-11-2027", "15-10-2027", "15-09-2027"])
+            hoy_after = history_db.get_mi_jefatura_hoy(tmp, course_name="6° Básico A")
+            self.assertIn("5.6", next(a for a in hoy_after["alerts"] if a["id"] == drop_nov["id"])["evidence"])
+            self.assertEqual(next(a for a in hoy_after["alerts"] if a["id"] == drop_nov["id"])["status"], "dismissed")
+
+            # Partial cut in December without attendance keeps November as latest_integral and attendance dimension reference
+            rep_dec, det_dec = _cut("01-12-2027", 5.4, is_partial=True, att=None)
+            history_db.ingest_snapshot(tmp, school_name="Colegio Santa María", institution_id=21069, school_year=2027, report=rep_dec, details=det_dec, sync_meta={"is_partial": True}, source_label="Dec parcial")
+            refs = history_db.get_dimension_references(tmp, course_name="6° Básico A", school_year=2027)
+            self.assertEqual(refs["latest_integral"]["id"], sid_nov)
+            self.assertEqual(refs["dimensions"]["attendance"]["snapshot_id"], sid_nov)
+
+    def test_phase31_homonym_events_isolation_and_course_year_dossier(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rep = {
+                "course": "6° Básico A",
+                "period": "Primer semestre 2027",
+                "cutoff": "10-05-2027",
+                "classGrade": 5.8,
+                "classAttendance": 91.0,
+                "positive": 0,
+                "negative": 1,
+                "students": [
+                    {"name": "Perez Soto Juan", "grade": 6.2, "attendance": 95.0},
+                    {"name": "Perez Soto Juan", "grade": 5.4, "attendance": 87.0},
+                ],
+            }
+            det = {
+                "start_date": "04-03-2027",
+                "students_detail": [
+                    {"student_key": "name:PEREZ SOTO JUAN", "name": "Perez Soto Juan", "n_lista": 1, "grade": 6.2, "attendance": 95.0, "subjects": {"Lenguaje": 6.2}},
+                    {"student_key": "name:PEREZ SOTO JUAN#2", "name": "Perez Soto Juan", "n_lista": 2, "grade": 5.4, "attendance": 87.0, "subjects": {"Lenguaje": 5.4}},
+                ],
+                "annotations_records": [
+                    {"student": "Perez Soto Juan", "date": "05-05-2027", "kind": "negative", "motivo": "Sin RUN", "detail": "Registro sin RUN"}
+                ],
+            }
+            history_db.ingest_snapshot(tmp, school_name="Colegio Santa María", institution_id=21069, school_year=2027, report=rep, details=det, sync_meta=None, source_label="Homónimos")
+            amb_events = history_db.list_ambiguous_events(tmp)
+            self.assertEqual(len(amb_events), 1)
+            self.assertEqual(amb_events[0]["link_status"], "ambiguous")
+
+            # Neither homonym receives the ambiguous event automatically
+            d1 = history_db.get_student_dossier(tmp, student_key="name:PEREZ SOTO JUAN", course_name="6° Básico A", school_year=2027)
+            d2 = history_db.get_student_dossier(tmp, student_key="name:PEREZ SOTO JUAN#2", course_name="6° Básico A", school_year=2027)
+            self.assertEqual(len(d1["timeline"]), 0)
+            self.assertEqual(len(d2["timeline"]), 0)
+
+            # Rectify link manually with trace -> appears ONLY in target dossier
+            history_db.rectify_event_link(tmp, amb_events[0]["id"], student_key="name:PEREZ SOTO JUAN#2", reason="Verificado en libro clases")
+            d1_after = history_db.get_student_dossier(tmp, student_key="name:PEREZ SOTO JUAN", course_name="6° Básico A", school_year=2027)
+            d2_after = history_db.get_student_dossier(tmp, student_key="name:PEREZ SOTO JUAN#2", course_name="6° Básico A", school_year=2027)
+            self.assertEqual(len(d1_after["timeline"]), 0)
+            self.assertEqual(len(d2_after["timeline"]), 1)
+
+            # Same name in different course/year without verified RUN must stay strictly isolated
+            rep_other = json.loads(json.dumps(rep))
+            rep_other["course"] = "7° Básico B"
+            rep_other["period"] = "Primer semestre 2028"
+            rep_other["cutoff"] = "10-05-2028"
+            rep_other["students"] = [{"name": "Perez Soto Juan", "grade": 4.5, "attendance": 80.0}]
+            det_other = {
+                "start_date": "04-03-2028",
+                "students_detail": [{"student_key": "name:PEREZ SOTO JUAN", "name": "Perez Soto Juan", "grade": 4.5, "attendance": 80.0, "subjects": {}}],
+            }
+            history_db.ingest_snapshot(tmp, school_name="Colegio Santa María", institution_id=21069, school_year=2028, report=rep_other, details=det_other, sync_meta=None, source_label="Otro año")
+            d_2027 = history_db.get_student_dossier(tmp, student_key="name:PEREZ SOTO JUAN", course_name="6° Básico A", school_year=2027)
+            self.assertEqual(len(d_2027["history"]), 1)
+            self.assertEqual(d_2027["history"][0]["course"], "6° Básico A")
+
+    def test_phase31_critical_course_mismatch_block_and_anonymous_pptx(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_data, old_state, old_det, old_set = (
+                app_server.DATA_DIR,
+                app_server.STATE_FILE,
+                app_server.DETAILS_FILE,
+                app_server.SETTINGS_FILE,
+            )
+            try:
+                app_server.DATA_DIR = tmp
+                app_server.STATE_FILE = os.path.join(tmp, "current_report.json")
+                app_server.DETAILS_FILE = os.path.join(tmp, "current_details.json")
+                app_server.SETTINGS_FILE = os.path.join(tmp, "settings.json")
+
+                calif_p = Path(tmp) / "calif.xlsx"
+                _make_calif_xlsx(calif_p, course="3° Básico A", period="Segundo semestre 2027", x_tag="X2")
+                parsed = lirmi_exports.build_jefatura_bundle(
+                    course="4° Básico A",
+                    period="Segundo semestre 2027",
+                    start_date="27-07-2027",
+                    cutoff="10-12-2027",
+                    calificaciones_path=str(calif_p),
+                )
+                app_server._save_state(parsed["report"], is_demo=False, source_label="Mismatch", details=parsed["details"])
+                # Even allow_critical=True must reject course/period mismatch!
+                with self.assertRaises(ValueError):
+                    app_server.generate_jefatura_ppts(out_dir=tmp, allow_critical=True)
+            finally:
+                app_server.DATA_DIR = old_data
+                app_server.STATE_FILE = old_state
+                app_server.DETAILS_FILE = old_det
+                app_server.SETTINGS_FILE = old_set
+
+        node_exe = app_paths.find_node()
+        if node_exe:
+            script = app_paths.get_bundle_dir() / "skills" / "lirmi-jefatura-ppt" / "scripts" / "generar.cjs"
+            with tempfile.TemporaryDirectory() as tmp2:
+                in_json = Path(tmp2) / "in.json"
+                in_json.write_text(
+                    json.dumps(
+                        {
+                            "course": "6° Básico A",
+                            "period": "Segundo semestre 2027",
+                            "cutoff": "16-12-2027",
+                            "classGrade": 6.1,
+                            "classAttendance": 92.0,
+                            "positive": 10,
+                            "negative": 2,
+                            "students": [{"name": "Nombre Secreto Unico 99", "grade": 6.5, "attendance": 96.0}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                out_dir = Path(tmp2) / "anon"
+                proc = subprocess.run([node_exe, str(script), str(in_json), str(out_dir), "--anonymous"], capture_output=True, text=True, check=True)
+                files = [Path(x.strip()) for x in proc.stdout.splitlines() if x.strip()]
+                self.assertEqual(len(files), 1)
+                with zipfile.ZipFile(files[0], "r") as zf:
+                    all_xml = "\n".join(zf.read(n).decode("utf-8", errors="ignore") for n in zf.namelist() if n.endswith(".xml"))
+                    self.assertNotIn("Nombre Secreto Unico 99", all_xml)
+
+    def test_phase31_v2_to_v3_migration_backup_and_storage_admin(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = history_db.get_db_path(tmp)
+            # Construct a realistic SQLite v2 DB manually (without v3 columns)
+            conn = sqlite3.connect(str(db_path))
+            try:
+                for ver, desc, stmts in history_db.MIGRATIONS:
+                    if ver <= 2:
+                        for sql in stmts:
+                            conn.execute(sql)
+                        conn.execute(
+                            "INSERT INTO schema_migrations(version, applied_at, description) VALUES (?, ?, ?)",
+                            (ver, "2026-10-01 10:00:00", desc),
+                        )
+                conn.execute(
+                    "INSERT INTO courses(school_name, institution_id, course_name, course_norm, school_year, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    ("Colegio Santa María", 21069, "6° Básico A", "6° basico a", 2026, "2026-10-01 10:00:00"),
+                )
+                conn.execute(
+                    "INSERT INTO snapshots(course_id, period, period_norm, cutoff, start_date, extracted_at, content_hash, is_partial, source_label, student_count, report_json, details_meta_json, sync_meta_json) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?, ?)",
+                    (1, "Segundo semestre 2026", "segundo semestre 2026", "15-10-2026", "27-07-2026", "2026-10-15 10:00:00", "legacyhash", "Import v2", "{}", "{}", "{}"),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # Trigger automatic migration to v3 -> must create pre_migration ZIP backup + set hash_version=1 & cutoff_iso
+            history_db.ensure_initialized(tmp)
+            zips = list(history_db.get_backups_dir(tmp).glob("pre_migration_*.zip"))
+            self.assertGreaterEqual(len(zips), 1)
+            snaps = history_db.list_snapshots(tmp)
+            self.assertEqual(len(snaps), 1)
+            self.assertEqual(snaps[0]["cutoff_iso"], "2026-10-15")
+            self.assertEqual(snaps[0]["hash_version"], 1)
+
+            # Storage admin preview & execution preserves external docente files when cleaning snapshots/courses
+            out_dir = Path(tmp) / "salidas"
+            out_dir.mkdir()
+            doc_file = out_dir / "mi_borrador_docente.docx"
+            doc_file.write_bytes(b"docente")
+
+            dry = history_db.admin_manage_storage(tmp, action="archive_year", target_year=2026, dry_run=True)
+            self.assertIn("2026", dry["message"])
+            history_db.admin_manage_storage(tmp, action="archive_year", target_year=2026, dry_run=False)
+            summary = history_db.get_storage_summary(tmp, out_dir=str(out_dir))
+            self.assertEqual(summary["years"][0]["all_archived"], 1)
+
+            history_db.admin_manage_storage(tmp, action="delete_snapshot", target_id=str(snaps[0]["id"]), dry_run=False)
+            self.assertEqual(len(history_db.list_snapshots(tmp)), 0)
+            self.assertTrue(doc_file.is_file())
 
 
 if __name__ == "__main__":

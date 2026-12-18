@@ -20,7 +20,7 @@ import zipfile
 
 import lirmi_exports
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 DEFAULT_ALERT_RULES: list[dict[str, Any]] = [
     {
@@ -361,6 +361,40 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             "CREATE INDEX IF NOT EXISTS idx_interviews_date ON student_interviews(status, interview_date)",
         ],
     ),
+    (
+        3,
+        "Fase 3.1: huellas v2, revisiones del mismo corte, orden cronológico, vínculos ambiguos y aislamiento curso/año",
+        [
+            "ALTER TABLE courses ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE students ADD COLUMN alias_key TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE students ADD COLUMN institution_id INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE students ADD COLUMN school_year INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE students ADD COLUMN course_id INTEGER",
+            "ALTER TABLE snapshots ADD COLUMN cutoff_iso TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE snapshots ADD COLUMN start_iso TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE snapshots ADD COLUMN hash_version INTEGER NOT NULL DEFAULT 2",
+            "ALTER TABLE snapshots ADD COLUMN revision_of_snapshot_id INTEGER REFERENCES snapshots(id) ON DELETE SET NULL",
+            "ALTER TABLE snapshots ADD COLUMN revision_no INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE snapshots ADD COLUMN is_latest_revision INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE snapshot_events ADD COLUMN run_hash TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE snapshot_events ADD COLUMN link_status TEXT NOT NULL DEFAULT 'matched'",
+            "ALTER TABLE snapshot_events ADD COLUMN candidate_ids_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE snapshot_events ADD COLUMN rectified_note TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE student_alerts ADD COLUMN source_cutoff_iso TEXT NOT NULL DEFAULT ''",
+            """
+            CREATE TABLE IF NOT EXISTS snapshot_link_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id INTEGER NOT NULL REFERENCES snapshot_events(id) ON DELETE CASCADE,
+                old_student_id INTEGER,
+                new_student_id INTEGER,
+                reason TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_snapshots_chron ON snapshots(course_id, is_latest_revision, cutoff_iso DESC, id DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_events_link_status ON snapshot_events(link_status, snapshot_id)",
+        ],
+    ),
 ]
 
 
@@ -437,31 +471,128 @@ def _dmy_sort_key(date_str: str) -> tuple[int, int, int]:
 
 
 def compute_snapshot_hash(report: dict[str, Any], details: dict[str, Any] | None) -> str:
+    """Normalized v2 hash invariant to row ordering/download paths while capturing subjects, event dates/details, coverage & provenance."""
     det = details or {}
-    ind_compact = [
-        {
-            "key": st.get("student_key") or lirmi_exports.norm_name(st.get("name", "")),
+
+    def _stable_student_row(st: dict[str, Any]) -> dict[str, Any]:
+        subjs = st.get("subjects") or {}
+        subj_pairs = sorted((str(k), v) for k, v in subjs.items())
+        return {
+            "name_norm": lirmi_exports.norm_name(st.get("name", "")),
+            "run_hash": str(st.get("run_hash") or ""),
+            "n_lista": st.get("n_lista"),
             "grade": st.get("grade"),
             "grade_s1": st.get("grade_s1"),
             "grade_s2": st.get("grade_s2"),
             "att": st.get("attendance"),
+            "att_st": st.get("att_status_kind", ""),
+            "wd": st.get("working_days"),
+            "ad": st.get("attended_days"),
+            "abs": st.get("absences"),
+            "abs_st": st.get("absences_status", ""),
+            "med": st.get("medical_leaves"),
+            "med_ap": st.get("medical_appts"),
+            "jus": st.get("justified_days"),
+            "unjus": st.get("unjustified_days"),
             "pos": st.get("positive"),
             "neg": st.get("negative"),
             "obs": st.get("observations"),
             "ent": st.get("interviews"),
+            "ann_st": st.get("annotations_status", ""),
             "tar": st.get("tardies"),
-            "abs": st.get("absences"),
-            "med": st.get("medical_leaves"),
-            "jus": st.get("justified_days"),
-            "risk": st.get("risk_alert", ""),
+            "tar_jus": st.get("tardies_justified"),
+            "tar_time": str(st.get("tardies_time") or ""),
+            "tar_st": st.get("tardies_status", ""),
+            "risk": str(st.get("risk_alert") or ""),
+            "risk_ins": str(st.get("risk_insufficient") or ""),
+            "risk_st": st.get("risk_status", ""),
+            "subjects": subj_pairs,
         }
-        for st in (det.get("students_detail") or [])
-    ]
+
+    detail_rows = det.get("students_detail") or []
+    if detail_rows:
+        ind_compact = [_stable_student_row(st) for st in detail_rows]
+    else:
+        ind_compact = [_stable_student_row(st) for st in (report.get("students") or [])]
+
+    ind_compact.sort(
+        key=lambda x: (
+            x["name_norm"],
+            x["run_hash"],
+            x["n_lista"] if x["n_lista"] is not None else -1,
+            json.dumps(x, ensure_ascii=False, sort_keys=True),
+        )
+    )
+
+    ann_norm = sorted(
+        [
+            {
+                "student_norm": lirmi_exports.norm_name(ev.get("student", "")),
+                "run_hash": str(ev.get("run_hash") or ""),
+                "date": str(ev.get("date") or ""),
+                "kind": str(ev.get("kind") or ""),
+                "type": str(ev.get("type") or ""),
+                "motivo": str(ev.get("motivo") or ""),
+                "category": str(ev.get("category") or ""),
+                "author": str(ev.get("author") or ""),
+                "subject": str(ev.get("subject") or ""),
+                "detail": str(ev.get("detail") or ""),
+                "agreements": str(ev.get("agreements") or ""),
+            }
+            for ev in (det.get("annotations_records") or [])
+        ],
+        key=lambda x: json.dumps(x, ensure_ascii=False, sort_keys=True),
+    )
+
+    abs_norm = sorted(
+        [
+            {
+                "student_norm": lirmi_exports.norm_name(ev.get("student", "")),
+                "run_hash": str(ev.get("run_hash") or ""),
+                "date": str(ev.get("date") or ""),
+                "motivo": str(ev.get("motivo") or ""),
+                "justified_by": str(ev.get("justified_by") or ""),
+                "is_justified": str(ev.get("is_justified") or ""),
+                "is_medical_leave": str(ev.get("is_medical_leave") or ""),
+            }
+            for ev in ((det.get("attendance_summary") or {}).get("absence_records") or [])
+        ],
+        key=lambda x: json.dumps(x, ensure_ascii=False, sort_keys=True),
+    )
+
+    reconcil_src = sorted(
+        [
+            {
+                "key": str(s.get("key") or ""),
+                "status": str(s.get("status") or ""),
+                "rows_read": int(s.get("rows_read") or 0),
+                "matched": int(s.get("matched") or 0),
+                "unmatched": len(s.get("unmatched_base") or []) + len(s.get("extra_in_source") or []),
+                "dups": len(s.get("duplicates") or []),
+                "ambig": len(s.get("ambiguities") or []),
+            }
+            for s in ((det.get("reconciliation") or {}).get("sources") or [])
+        ],
+        key=lambda x: x["key"],
+    )
+
     payload = {
-        "report": report,
-        "indicators": ind_compact,
-        "ann_count": len(det.get("annotations_records") or []),
-        "abs_count": len((det.get("attendance_summary") or {}).get("absence_records") or []),
+        "hash_v": 2,
+        "course": lirmi_exports.norm_text(report.get("course", "")),
+        "period": lirmi_exports.norm_text(report.get("period", "")),
+        "cutoff": str(report.get("cutoff") or "").strip(),
+        "start_date": str(det.get("start_date") or "").strip(),
+        "is_annual": bool(det.get("is_annual")),
+        "classGrade": report.get("classGrade"),
+        "classAttendance": report.get("classAttendance"),
+        "positive": report.get("positive"),
+        "negative": report.get("negative"),
+        "tardies_summary": det.get("tardies_summary"),
+        "withdrawn": sorted(lirmi_exports.norm_name(w) for w in (det.get("withdrawn_names") or [])),
+        "students": ind_compact,
+        "annotations": ann_norm,
+        "absences": abs_norm,
+        "sources": reconcil_src,
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -519,6 +650,8 @@ def ensure_initialized(
                     (ver, _now_iso(), desc),
                 )
         _seed_alert_rules(conn)
+        if cur_ver < 3:
+            _post_v3_backfill(conn)
 
     # Import existing non-demo current_report.json once without inventing historical cuts
     if existing_state and not existing_state.get("is_demo") and existing_state.get("report"):
@@ -539,6 +672,71 @@ def ensure_initialized(
                 extracted_at=str(existing_state.get("official_updated_at") or existing_state.get("updated_at") or _now_iso()),
             )
     return db_path
+
+
+def _post_v3_backfill(conn: sqlite3.Connection) -> None:
+    """Populate v3 chronological, revision, scope, and verified-hash columns without fabricating missing fields."""
+    snaps = conn.execute(
+        "SELECT id, course_id, period_norm, cutoff, start_date, content_hash, report_json, details_meta_json FROM snapshots ORDER BY id ASC"
+    ).fetchall()
+    groups: dict[tuple[int, str, str], list[sqlite3.Row]] = {}
+    for s in snaps:
+        c_iso = _to_iso_cmp(s["cutoff"])
+        st_iso = _to_iso_cmp(s["start_date"])
+        conn.execute("UPDATE snapshots SET cutoff_iso = ?, start_iso = ? WHERE id = ?", (c_iso, st_iso, s["id"]))
+        groups.setdefault((int(s["course_id"]), str(s["period_norm"]), str(s["cutoff"])), []).append(s)
+
+    for _gk, items in groups.items():
+        root_id = int(items[0]["id"])
+        for idx, it in enumerate(items):
+            rev_of = root_id if idx > 0 else None
+            is_last = 1 if idx == len(items) - 1 else 0
+            conn.execute(
+                "UPDATE snapshots SET revision_of_snapshot_id = ?, revision_no = ?, is_latest_revision = ? WHERE id = ?",
+                (rev_of, idx + 1, is_last, it["id"]),
+            )
+
+    # Populate source_cutoff_iso on alerts from source_snapshot_id
+    conn.execute(
+        """
+        UPDATE student_alerts
+        SET source_cutoff_iso = COALESCE(
+            (SELECT s.cutoff_iso FROM snapshots s WHERE s.id = student_alerts.source_snapshot_id),
+            ''
+        )
+        WHERE source_cutoff_iso = ''
+        """
+    )
+
+    # Populate course/year scope metadata on single-course legacy student rows
+    st_rows = conn.execute("SELECT id, run_hash FROM students WHERE course_id IS NULL").fetchall()
+    for sr in st_rows:
+        enr = conn.execute(
+            """
+            SELECT e.course_id, c.school_year, COALESCE(c.institution_id, 0) AS institution_id
+            FROM enrollments e JOIN courses c ON c.id = e.course_id
+            WHERE e.student_id = ?
+            ORDER BY e.last_seen_at DESC LIMIT 1
+            """,
+            (sr["id"],),
+        ).fetchone()
+        if enr:
+            conn.execute(
+                "UPDATE students SET course_id = ?, school_year = ?, institution_id = ? WHERE id = ?",
+                (enr["course_id"], enr["school_year"], enr["institution_id"], sr["id"]),
+            )
+
+    # Mark snapshots without complete stored detail/event structure as legacy hash_version = 1
+    for s in snaps:
+        inds = conn.execute("SELECT provenance_json, subjects_json FROM snapshot_indicators WHERE snapshot_id = ?", (s["id"],)).fetchall()
+        has_complete_inds = bool(inds) and any(
+            (r["provenance_json"] and r["provenance_json"] != "{}") or (r["subjects_json"] and r["subjects_json"] != "{}")
+            for r in inds
+        )
+        conn.execute(
+            "UPDATE snapshots SET hash_version = ? WHERE id = ?",
+            (2 if has_complete_inds else 1, s["id"]),
+        )
 
 
 def _upsert_course(
@@ -571,19 +769,107 @@ def _upsert_student(
     run_hash: str,
     name: str,
     now_str: str,
+    course_id: int | None = None,
+    school_year: int = 0,
+    institution_id: int | None = None,
 ) -> int:
     n_norm = lirmi_exports.norm_name(name)
-    row = conn.execute("SELECT id, canonical_name, run_hash FROM students WHERE student_key = ?", (student_key,)).fetchone()
-    if row:
-        if name and (row["canonical_name"] != name or (run_hash and not row["run_hash"])):
+    inst_val = int(institution_id) if institution_id else 0
+    cid_val = int(course_id) if course_id else None
+
+    if run_hash:
+        row = conn.execute(
+            """
+            SELECT id, canonical_name, run_hash, institution_id
+            FROM students
+            WHERE (student_key = ? OR run_hash = ? OR alias_key = ?)
+              AND (institution_id = 0 OR institution_id = ?)
+            LIMIT 1
+            """,
+            (student_key, run_hash, student_key, inst_val),
+        ).fetchone()
+        if row:
+            if name and (row["canonical_name"] != name or not row["run_hash"] or (inst_val and not row["institution_id"])):
+                conn.execute(
+                    """
+                    UPDATE students
+                    SET canonical_name = ?, name_norm = ?,
+                        run_hash = CASE WHEN run_hash = '' THEN ? ELSE run_hash END,
+                        institution_id = CASE WHEN institution_id = 0 THEN ? ELSE institution_id END,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (name, n_norm, run_hash, inst_val, now_str, row["id"]),
+                )
+            return int(row["id"])
+        cand_key = student_key
+        if conn.execute("SELECT 1 FROM students WHERE student_key = ?", (cand_key,)).fetchone():
+            cand_key = f"inst{inst_val}:{student_key}"
+        cur = conn.execute(
+            """
+            INSERT INTO students(student_key, alias_key, run_hash, canonical_name, name_norm, institution_id, school_year, course_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (cand_key, student_key, run_hash, name, n_norm, inst_val, int(school_year), cid_val, now_str, now_str),
+        )
+        return int(cur.lastrowid)
+
+    # Non-RUN student keys stay strictly scoped to their active course/year so homonyms never collide across courses or years
+    if cid_val is not None:
+        scoped = conn.execute(
+            """
+            SELECT id, canonical_name
+            FROM students
+            WHERE (student_key = ? OR alias_key = ?) AND course_id = ?
+            LIMIT 1
+            """,
+            (student_key, student_key, cid_val),
+        ).fetchone()
+        if scoped:
+            if name and scoped["canonical_name"] != name:
+                conn.execute(
+                    "UPDATE students SET canonical_name = ?, name_norm = ?, updated_at = ? WHERE id = ?",
+                    (name, n_norm, now_str, scoped["id"]),
+                )
+            return int(scoped["id"])
+
+    existing_global = conn.execute(
+        "SELECT id, canonical_name, course_id FROM students WHERE student_key = ?",
+        (student_key,),
+    ).fetchone()
+    if existing_global:
+        ex_cid = existing_global["course_id"]
+        other_enr = None
+        if cid_val is not None:
+            other_enr = conn.execute(
+                "SELECT course_id FROM enrollments WHERE student_id = ? AND course_id != ? LIMIT 1",
+                (existing_global["id"], cid_val),
+            ).fetchone()
+        if (ex_cid is None or ex_cid == cid_val) and not other_enr:
             conn.execute(
-                "UPDATE students SET canonical_name = ?, name_norm = ?, run_hash = CASE WHEN run_hash = '' THEN ? ELSE run_hash END, updated_at = ? WHERE id = ?",
-                (name, n_norm, run_hash, now_str, row["id"]),
+                """
+                UPDATE students
+                SET canonical_name = COALESCE(NULLIF(?, ''), canonical_name),
+                    name_norm = ?,
+                    course_id = COALESCE(course_id, ?),
+                    school_year = CASE WHEN school_year = 0 THEN ? ELSE school_year END,
+                    institution_id = CASE WHEN institution_id = 0 THEN ? ELSE institution_id END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (name, n_norm, cid_val, int(school_year), inst_val, now_str, existing_global["id"]),
             )
-        return int(row["id"])
+            return int(existing_global["id"])
+
+    db_key = f"c{cid_val}:{student_key}" if (existing_global and cid_val is not None) else student_key
+    if conn.execute("SELECT 1 FROM students WHERE student_key = ?", (db_key,)).fetchone():
+        db_key = f"c{cid_val}:{school_year}:{student_key}"
     cur = conn.execute(
-        "INSERT INTO students(student_key, run_hash, canonical_name, name_norm, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-        (student_key, run_hash, name, n_norm, now_str, now_str),
+        """
+        INSERT INTO students(student_key, alias_key, run_hash, canonical_name, name_norm, institution_id, school_year, course_id, created_at, updated_at)
+        VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (db_key, student_key, name, n_norm, inst_val, int(school_year), cid_val, now_str, now_str),
     )
     return int(cur.lastrowid)
 
@@ -631,7 +917,12 @@ def ingest_snapshot(
     meta = sync_meta or {}
     c_hash = compute_snapshot_hash(report, det)
     p_norm = lirmi_exports.norm_text(report.get("period", ""))
+    cutoff_str = str(report.get("cutoff") or "").strip()
+    start_str = str(det.get("start_date") or "").strip()
+    cutoff_iso = _to_iso_cmp(cutoff_str)
+    start_iso = _to_iso_cmp(start_str)
 
+    later_snap_ids: list[int] = []
     with _connect(db_path) as conn:
         course_id = _upsert_course(
             conn,
@@ -641,11 +932,30 @@ def ingest_snapshot(
             school_year=school_year,
         )
         existing = conn.execute(
-            "SELECT id FROM snapshots WHERE course_id = ? AND period_norm = ? AND cutoff = ? AND content_hash = ?",
-            (course_id, p_norm, report["cutoff"], c_hash),
+            "SELECT id, revision_no, revision_of_snapshot_id FROM snapshots WHERE course_id = ? AND period_norm = ? AND cutoff = ? AND content_hash = ?",
+            (course_id, p_norm, cutoff_str, c_hash),
         ).fetchone()
         if existing:
-            return {"snapshot_id": int(existing["id"]), "deduplicated": True, "course_id": course_id}
+            return {
+                "snapshot_id": int(existing["id"]),
+                "deduplicated": True,
+                "course_id": course_id,
+                "revision_no": int(existing["revision_no"] or 1),
+            }
+
+        prior_same_cut = conn.execute(
+            "SELECT id, revision_no, revision_of_snapshot_id FROM snapshots WHERE course_id = ? AND period_norm = ? AND cutoff = ? ORDER BY revision_no ASC, id ASC",
+            (course_id, p_norm, cutoff_str),
+        ).fetchall()
+        revision_of_id: int | None = None
+        revision_no = 1
+        if prior_same_cut:
+            revision_of_id = int(prior_same_cut[0]["revision_of_snapshot_id"] or prior_same_cut[0]["id"])
+            revision_no = max(int(r["revision_no"] or 1) for r in prior_same_cut) + 1
+            conn.execute(
+                "UPDATE snapshots SET is_latest_revision = 0 WHERE course_id = ? AND period_norm = ? AND cutoff = ?",
+                (course_id, p_norm, cutoff_str),
+            )
 
         details_meta = {
             k: v
@@ -655,19 +965,24 @@ def ingest_snapshot(
         cur = conn.execute(
             """
             INSERT INTO snapshots(
-                course_id, period, period_norm, cutoff, start_date, extracted_at, content_hash,
+                course_id, period, period_norm, cutoff, cutoff_iso, start_date, start_iso, extracted_at,
+                content_hash, hash_version, revision_of_snapshot_id, revision_no, is_latest_revision,
                 is_partial, source_label, class_grade, class_attendance, positive, negative,
                 student_count, report_json, details_meta_json, sync_meta_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 2, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 course_id,
                 report["period"],
                 p_norm,
-                report["cutoff"],
-                str(det.get("start_date") or ""),
+                cutoff_str,
+                cutoff_iso,
+                start_str,
+                start_iso,
                 now_str,
                 c_hash,
+                revision_of_id,
+                revision_no,
                 1 if meta.get("is_partial") else 0,
                 source_label,
                 report.get("classGrade"),
@@ -737,19 +1052,38 @@ def ingest_snapshot(
                 for idx, s in enumerate(report.get("students") or [], start=1)
             ]
 
-        name_to_sid: dict[str, int] = {}
+        run_to_sid: dict[str, int] = {}
+        name_to_sids: dict[str, list[int]] = {}
+        token_to_sids: dict[str, list[int]] = {}
+        name_counts: dict[str, int] = {}
+        for dr in detail_rows:
+            dn = lirmi_exports.norm_name(dr.get("name", ""))
+            if dn:
+                name_counts[dn] = name_counts.get(dn, 0) + 1
         dup_names = {
             lirmi_exports.norm_name(x)
             for s_item in reconcil_sources
             for x in (s_item.get("duplicates") or [])
-        }
+        } | {dn for dn, cnt in name_counts.items() if cnt > 1}
+
         for row in detail_rows:
             sname = str(row.get("name") or "").strip()
             if not sname:
                 continue
             skey = str(row.get("student_key") or f"name:{lirmi_exports.norm_name(sname)}")
-            r_hash = skey.replace("runh:", "") if skey.startswith("runh:") else ""
-            sid = _upsert_student(conn, student_key=skey, run_hash=r_hash, name=sname, now_str=now_str)
+            r_hash = str(row.get("run_hash") or "")
+            if not r_hash and (skey.startswith("runh:") or skey.startswith("ihash:")):
+                r_hash = skey
+            sid = _upsert_student(
+                conn,
+                student_key=skey,
+                run_hash=r_hash,
+                name=sname,
+                now_str=now_str,
+                course_id=course_id,
+                school_year=school_year,
+                institution_id=institution_id,
+            )
             _upsert_enrollment(
                 conn,
                 course_id=course_id,
@@ -758,9 +1092,18 @@ def ingest_snapshot(
                 status="active",
                 now_str=now_str,
             )
+            if r_hash:
+                run_to_sid[r_hash] = sid
             n_key = lirmi_exports.norm_name(sname)
-            if n_key not in dup_names and n_key not in name_to_sid:
-                name_to_sid[n_key] = sid
+            t_key = lirmi_exports.name_token_key(sname)
+            if n_key:
+                name_to_sids.setdefault(n_key, [])
+                if sid not in name_to_sids[n_key]:
+                    name_to_sids[n_key].append(sid)
+            if t_key:
+                token_to_sids.setdefault(t_key, [])
+                if sid not in token_to_sids[t_key]:
+                    token_to_sids[t_key].append(sid)
 
             provenance = {
                 "att": row.get("att_status_kind", ""),
@@ -816,26 +1159,60 @@ def ingest_snapshot(
             w_norm = lirmi_exports.norm_name(wname)
             if w_norm:
                 w_key = f"name:{w_norm}"
-                wid = _upsert_student(conn, student_key=w_key, run_hash="", name=wname, now_str=now_str)
+                wid = _upsert_student(
+                    conn,
+                    student_key=w_key,
+                    run_hash="",
+                    name=wname,
+                    now_str=now_str,
+                    course_id=course_id,
+                    school_year=school_year,
+                    institution_id=institution_id,
+                )
                 _upsert_enrollment(conn, course_id=course_id, student_id=wid, n_lista=None, status="withdrawn", now_str=now_str)
 
-        # Deduplicated events (annotations + absences)
+        def _match_event_student(rec_item: dict[str, Any], st_name: str) -> tuple[int | None, str, str, list[int]]:
+            ev_rhash = str(rec_item.get("run_hash") or "").strip()
+            if ev_rhash and ev_rhash in run_to_sid:
+                return run_to_sid[ev_rhash], ev_rhash, "matched", []
+            n_norm = lirmi_exports.norm_name(st_name)
+            if not n_norm or n_norm == lirmi_exports.norm_name("Registro general del curso"):
+                return None, ev_rhash, "course_general", []
+            exact_cands = name_to_sids.get(n_norm) or []
+            if len(exact_cands) == 1 and n_norm not in dup_names:
+                return exact_cands[0], ev_rhash, "matched", []
+            if len(exact_cands) > 1 or n_norm in dup_names:
+                return None, ev_rhash, "ambiguous", exact_cands
+            tok_cands = token_to_sids.get(lirmi_exports.name_token_key(st_name)) or []
+            if len(tok_cands) == 1:
+                return tok_cands[0], ev_rhash, "matched", []
+            if len(tok_cands) > 1:
+                return None, ev_rhash, "ambiguous", tok_cands
+            return None, ev_rhash, "unlinked", []
+
+        # Deduplicated events (annotations + absences) sorted stably to avoid row-order hash churn
+        ann_occ: dict[str, int] = {}
         for rec in (det.get("annotations_records") or []):
             st_name = str(rec.get("student") or "")
-            sid = name_to_sid.get(lirmi_exports.norm_name(st_name))
-            raw_sig = json.dumps(rec, ensure_ascii=False, sort_keys=True)
+            sid, ev_rhash, l_status, cands = _match_event_student(rec, st_name)
+            base_sig = json.dumps(rec, ensure_ascii=False, sort_keys=True)
+            ann_occ[base_sig] = ann_occ.get(base_sig, 0) + 1
+            raw_sig = f"{ann_occ[base_sig]}|{base_sig}"
             ehash = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:20]
             conn.execute(
                 """
                 INSERT OR IGNORE INTO snapshot_events(
-                    snapshot_id, student_id, student_name, event_kind, event_hash, event_date,
-                    category, title, author, subject, detail, agreements, extra_json
-                ) VALUES (?, ?, ?, 'annotation', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    snapshot_id, student_id, student_name, run_hash, link_status, candidate_ids_json,
+                    event_kind, event_hash, event_date, category, title, author, subject, detail, agreements, extra_json
+                ) VALUES (?, ?, ?, ?, ?, ?, 'annotation', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     snapshot_id,
                     sid,
                     st_name,
+                    ev_rhash,
+                    l_status,
+                    json.dumps(cands),
                     ehash,
                     str(rec.get("date") or ""),
                     str(rec.get("kind") or rec.get("type") or ""),
@@ -849,22 +1226,28 @@ def ingest_snapshot(
             )
 
         att_sum = det.get("attendance_summary") or {}
-        for idx_abs, rec in enumerate(att_sum.get("absence_records") or []):
+        abs_occ: dict[str, int] = {}
+        for rec in (att_sum.get("absence_records") or []):
             st_name = str(rec.get("student") or "")
-            sid = name_to_sid.get(lirmi_exports.norm_name(st_name))
-            raw_sig = f"{idx_abs}|" + json.dumps(rec, ensure_ascii=False, sort_keys=True)
+            sid, ev_rhash, l_status, cands = _match_event_student(rec, st_name)
+            base_sig = json.dumps(rec, ensure_ascii=False, sort_keys=True)
+            abs_occ[base_sig] = abs_occ.get(base_sig, 0) + 1
+            raw_sig = f"{abs_occ[base_sig]}|{base_sig}"
             ehash = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:20]
             conn.execute(
                 """
                 INSERT OR IGNORE INTO snapshot_events(
-                    snapshot_id, student_id, student_name, event_kind, event_hash, event_date,
-                    category, title, author, subject, detail, agreements, extra_json
-                ) VALUES (?, ?, ?, 'absence', ?, ?, ?, ?, ?, '', '', '', ?)
+                    snapshot_id, student_id, student_name, run_hash, link_status, candidate_ids_json,
+                    event_kind, event_hash, event_date, category, title, author, subject, detail, agreements, extra_json
+                ) VALUES (?, ?, ?, ?, ?, ?, 'absence', ?, ?, ?, ?, ?, '', '', '', ?)
                 """,
                 (
                     snapshot_id,
                     sid,
                     st_name,
+                    ev_rhash,
+                    l_status,
+                    json.dumps(cands),
                     ehash,
                     str(rec.get("date") or ""),
                     "medical_leave" if rec.get("is_medical_leave") == "1" else ("justified" if rec.get("is_justified") == "1" else "unjustified"),
@@ -874,28 +1257,63 @@ def ingest_snapshot(
                 ),
             )
 
+        if cutoff_iso:
+            later_rows = conn.execute(
+                """
+                SELECT id FROM snapshots
+                WHERE course_id = ? AND is_latest_revision = 1 AND cutoff_iso > ?
+                ORDER BY cutoff_iso ASC, id ASC
+                """,
+                (course_id, cutoff_iso),
+            ).fetchall()
+            later_snap_ids = [int(r["id"]) for r in later_rows]
+
     evaluate_snapshot_alerts(data_dir, snapshot_id)
-    return {"snapshot_id": snapshot_id, "deduplicated": False, "course_id": course_id}
+    for lid in later_snap_ids:
+        evaluate_snapshot_alerts(data_dir, lid, is_backfill_recalc=True)
+    return {
+        "snapshot_id": snapshot_id,
+        "deduplicated": False,
+        "course_id": course_id,
+        "revision_no": revision_no,
+        "revision_of_snapshot_id": revision_of_id,
+    }
 
 
-def list_snapshots(data_dir: str, course_name: str = "", limit: int = 50) -> list[dict[str, Any]]:
+def list_snapshots(
+    data_dir: str,
+    course_name: str = "",
+    limit: int = 50,
+    *,
+    include_revisions: bool = True,
+    school_year: int | None = None,
+) -> list[dict[str, Any]]:
     db_path = get_db_path(data_dir)
     if not db_path.is_file():
         return []
     with _connect(db_path) as conn:
         sql = """
-            SELECT s.id, s.course_id, c.course_name, c.school_name, c.school_year,
-                   s.period, s.cutoff, s.start_date, s.extracted_at, s.content_hash,
+            SELECT s.id, s.course_id, c.course_name, c.school_name, c.school_year, c.archived,
+                   s.period, s.period_norm, s.cutoff, s.cutoff_iso, s.start_date, s.start_iso, s.extracted_at,
+                   s.content_hash, s.hash_version, s.revision_of_snapshot_id, s.revision_no, s.is_latest_revision,
                    s.is_partial, s.is_meeting_ref, s.meeting_label, s.source_label,
                    s.class_grade, s.class_attendance, s.positive, s.negative, s.student_count
             FROM snapshots s
             JOIN courses c ON c.id = s.course_id
         """
+        clauses: list[str] = []
         params: list[Any] = []
         if course_name.strip():
-            sql += " WHERE c.course_norm = ?"
+            clauses.append("c.course_norm = ?")
             params.append(lirmi_exports.norm_text(course_name))
-        sql += " ORDER BY s.id DESC LIMIT ?"
+        if school_year is not None:
+            clauses.append("c.school_year = ?")
+            params.append(int(school_year))
+        if not include_revisions:
+            clauses.append("s.is_latest_revision = 1")
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY s.cutoff_iso DESC, s.revision_no DESC, s.id DESC LIMIT ?"
         params.append(int(limit))
         rows = conn.execute(sql, params).fetchall()
         out: list[dict[str, Any]] = []
@@ -911,11 +1329,17 @@ def list_snapshots(data_dir: str, course_name: str = "", limit: int = 50) -> lis
                     "course": r["course_name"],
                     "school_name": r["school_name"],
                     "school_year": r["school_year"],
+                    "archived": bool(r["archived"]),
                     "period": r["period"],
                     "cutoff": r["cutoff"],
+                    "cutoff_iso": r["cutoff_iso"],
                     "start_date": r["start_date"],
                     "extracted_at": r["extracted_at"],
                     "content_hash": r["content_hash"][:12],
+                    "hash_version": int(r["hash_version"] or 1),
+                    "revision_of_snapshot_id": r["revision_of_snapshot_id"],
+                    "revision_no": int(r["revision_no"] or 1),
+                    "is_latest_revision": bool(r["is_latest_revision"]),
                     "is_partial": bool(r["is_partial"]),
                     "is_meeting_ref": bool(r["is_meeting_ref"]),
                     "meeting_label": r["meeting_label"],
@@ -1176,6 +1600,12 @@ def compare_snapshots(data_dir: str, snapshot_a_id: int, snapshot_b_id: int) -> 
                 "compatible": False,
                 "reason": f"Períodos no comparables directamente ({sa['period']} vs {sb['period']}). Selecciona dos cortes del mismo período o etapa.",
             }
+        if sa["period_norm"] == sb["period_norm"] and str(sa["cutoff"] or "").strip() == str(sb["cutoff"] or "").strip():
+            return {
+                "compatible": False,
+                "is_same_cutoff_revision": True,
+                "reason": f"Ambos registros son revisiones del mismo corte ({sa['cutoff']}); no representan evolución temporal.",
+            }
 
         inds_a = {
             r["student_key"]: dict(r)
@@ -1331,27 +1761,56 @@ def get_student_dossier(
     student_key: str = "",
     student_name: str = "",
     course_name: str = "",
+    school_year: int | None = None,
+    include_cross_year: bool = False,
 ) -> dict[str, Any] | None:
     db_path = get_db_path(data_dir)
     if not db_path.is_file():
         return None
     with _connect(db_path) as conn:
+        target_cid: int | None = None
+        if course_name.strip():
+            c_sql = "SELECT id FROM courses WHERE course_norm = ?"
+            c_params: list[Any] = [lirmi_exports.norm_text(course_name)]
+            if school_year is not None:
+                c_sql += " AND school_year = ?"
+                c_params.append(int(school_year))
+            c_sql += " ORDER BY school_year DESC, id DESC LIMIT 1"
+            c_match = conn.execute(c_sql, c_params).fetchone()
+            if c_match:
+                target_cid = int(c_match["id"])
+
         st_row = None
         if student_key.strip():
-            st_row = conn.execute("SELECT * FROM students WHERE student_key = ?", (student_key.strip(),)).fetchone()
+            sk = student_key.strip()
+            if target_cid is not None:
+                st_row = conn.execute(
+                    """
+                    SELECT st.* FROM students st
+                    LEFT JOIN enrollments e ON e.student_id = st.id AND e.course_id = ?
+                    WHERE (st.student_key = ? OR st.alias_key = ?)
+                      AND (e.course_id = ? OR st.course_id = ? OR st.run_hash != '')
+                    ORDER BY CASE WHEN e.course_id = ? THEN 0 ELSE 1 END, st.id DESC LIMIT 1
+                    """,
+                    (target_cid, sk, sk, target_cid, target_cid, target_cid),
+                ).fetchone()
+            if not st_row:
+                st_row = conn.execute(
+                    "SELECT * FROM students WHERE student_key = ? OR alias_key = ? ORDER BY id DESC LIMIT 1",
+                    (sk, sk),
+                ).fetchone()
         if not st_row and student_name.strip():
             n_norm = lirmi_exports.norm_name(student_name)
             cands = conn.execute("SELECT * FROM students WHERE name_norm = ?", (n_norm,)).fetchall()
             if len(cands) == 1:
                 st_row = cands[0]
-            elif len(cands) > 1 and course_name.strip():
-                cn = lirmi_exports.norm_text(course_name)
+            elif len(cands) > 1 and target_cid is not None:
                 filtered = [
                     c
                     for c in cands
                     if conn.execute(
-                        "SELECT 1 FROM enrollments e JOIN courses co ON co.id = e.course_id WHERE e.student_id = ? AND co.course_norm = ?",
-                        (c["id"], cn),
+                        "SELECT 1 FROM enrollments WHERE student_id = ? AND course_id = ?",
+                        (c["id"], target_cid),
                     ).fetchone()
                 ]
                 if len(filtered) == 1:
@@ -1360,26 +1819,47 @@ def get_student_dossier(
             return None
 
         sid = int(st_row["id"])
-        enr = conn.execute(
-            """
+        enr_sql = """
             SELECT e.n_lista, e.status, c.course_name, c.school_year, c.id AS course_id
             FROM enrollments e JOIN courses c ON c.id = e.course_id
             WHERE e.student_id = ?
-            ORDER BY e.last_seen_at DESC LIMIT 1
-            """,
-            (sid,),
-        ).fetchone()
+        """
+        enr_params: list[Any] = [sid]
+        if target_cid is not None:
+            enr_sql += " AND e.course_id = ?"
+            enr_params.append(target_cid)
+        enr_sql += " ORDER BY e.last_seen_at DESC LIMIT 1"
+        enr = conn.execute(enr_sql, enr_params).fetchone()
+        if not enr and target_cid is None:
+            enr = conn.execute(
+                """
+                SELECT e.n_lista, e.status, c.course_name, c.school_year, c.id AS course_id
+                FROM enrollments e JOIN courses c ON c.id = e.course_id
+                WHERE e.student_id = ?
+                ORDER BY e.last_seen_at DESC LIMIT 1
+                """,
+                (sid,),
+            ).fetchone()
+
+        active_cid = target_cid or (int(enr["course_id"]) if enr else None)
+        allow_cross = bool(include_cross_year and st_row["run_hash"])
+        course_scope_sql = ""
+        scope_params: list[Any] = []
+        if active_cid is not None and not allow_cross:
+            course_scope_sql = " AND s.course_id = ?"
+            scope_params = [active_cid]
 
         ind_rows = conn.execute(
-            """
-            SELECT si.*, s.period, s.cutoff, s.start_date, s.extracted_at, s.is_partial, s.is_meeting_ref, s.meeting_label, c.course_name
+            f"""
+            SELECT si.*, s.period, s.cutoff, s.cutoff_iso, s.start_date, s.extracted_at, s.is_partial,
+                   s.is_meeting_ref, s.meeting_label, s.revision_no, c.course_name
             FROM snapshot_indicators si
             JOIN snapshots s ON s.id = si.snapshot_id
             JOIN courses c ON c.id = s.course_id
-            WHERE si.student_id = ?
-            ORDER BY s.id ASC
+            WHERE si.student_id = ? AND s.is_latest_revision = 1 {course_scope_sql}
+            ORDER BY s.cutoff_iso ASC, s.id ASC
             """,
-            (sid,),
+            [sid, *scope_params],
         ).fetchall()
 
         history: list[dict[str, Any]] = []
@@ -1399,6 +1879,7 @@ def get_student_dossier(
                     "period": r["period"],
                     "cutoff": r["cutoff"],
                     "extracted_at": r["extracted_at"],
+                    "revision_no": int(r["revision_no"] or 1),
                     "is_partial": bool(r["is_partial"]),
                     "is_meeting_ref": bool(r["is_meeting_ref"]),
                     "meeting_label": r["meeting_label"] or "",
@@ -1435,16 +1916,16 @@ def get_student_dossier(
             for subj in subject_names
         ]
 
-        # Deduplicated timeline across snapshots (using latest snapshot per unique event_hash)
+        # Deduplicated timeline across latest-revision snapshots in scope
         ev_rows = conn.execute(
-            """
+            f"""
             SELECT ev.*, s.cutoff, s.period
             FROM snapshot_events ev
             JOIN snapshots s ON s.id = ev.snapshot_id
-            WHERE ev.student_id = ?
-            ORDER BY ev.snapshot_id DESC, ev.id DESC
+            WHERE ev.student_id = ? AND s.is_latest_revision = 1 {course_scope_sql}
+            ORDER BY s.cutoff_iso DESC, ev.snapshot_id DESC, ev.id DESC
             """,
-            (sid,),
+            [sid, *scope_params],
         ).fetchall()
         seen_ev: set[tuple[str, str]] = set()
         timeline: list[dict[str, Any]] = []
@@ -1465,25 +1946,30 @@ def get_student_dossier(
                     "detail": ev["detail"],
                     "agreements": ev["agreements"],
                     "cutoff": ev["cutoff"],
+                    "link_status": ev["link_status"] or "matched",
                 }
             )
         timeline.sort(key=lambda item: _dmy_sort_key(item.get("date", "")), reverse=True)
 
+        f_sql = " AND course_id = ?" if (active_cid is not None and not allow_cross) else ""
+        f_params: list[Any] = [st_row["student_key"]]
+        if f_sql:
+            f_params.append(active_cid)
         alerts_rows = conn.execute(
-            "SELECT * FROM student_alerts WHERE student_key = ? ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'reviewed' THEN 1 WHEN 'snoozed' THEN 2 ELSE 3 END, id DESC",
-            (st_row["student_key"],),
+            f"SELECT * FROM student_alerts WHERE student_key = ?{f_sql} ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'reviewed' THEN 1 WHEN 'snoozed' THEN 2 ELSE 3 END, id DESC",
+            f_params,
         ).fetchall()
         interviews_rows = conn.execute(
-            "SELECT * FROM student_interviews WHERE student_key = ? ORDER BY id DESC",
-            (st_row["student_key"],),
+            f"SELECT * FROM student_interviews WHERE student_key = ?{f_sql} ORDER BY id DESC",
+            f_params,
         ).fetchall()
         commitments_rows = conn.execute(
-            "SELECT * FROM student_commitments WHERE student_key = ? ORDER BY id DESC",
-            (st_row["student_key"],),
+            f"SELECT * FROM student_commitments WHERE student_key = ?{f_sql} ORDER BY id DESC",
+            f_params,
         ).fetchall()
         referrals_rows = conn.execute(
-            "SELECT * FROM student_referrals WHERE student_key = ? ORDER BY id DESC",
-            (st_row["student_key"],),
+            f"SELECT * FROM student_referrals WHERE student_key = ?{f_sql} ORDER BY id DESC",
+            f_params,
         ).fetchall()
 
         latest = history[-1] if history else None
@@ -1491,10 +1977,11 @@ def get_student_dossier(
             "student": {
                 "student_key": st_row["student_key"],
                 "name": st_row["canonical_name"],
-                "course": enr["course_name"] if enr else "",
-                "school_year": enr["school_year"] if enr else None,
+                "course": enr["course_name"] if enr else course_name,
+                "school_year": enr["school_year"] if enr else school_year,
                 "n_lista": enr["n_lista"] if enr else None,
                 "status": enr["status"] if enr else "active",
+                "has_verified_identity": bool(st_row["run_hash"]),
             },
             "latest": latest,
             "history": history,
@@ -1675,12 +2162,14 @@ def _upsert_alert_row(
     snapshot_id: int | None,
     event_ref: str,
     next_action: str,
+    source_cutoff_iso: str = "",
+    is_backfill_recalc: bool = False,
 ) -> None:
     now = _now_iso()
     today_iso = datetime.now().strftime("%Y-%m-%d")
     existing = conn.execute(
         """
-        SELECT id, status, snooze_until, event_ref
+        SELECT id, status, snooze_until, event_ref, source_cutoff_iso
         FROM student_alerts
         WHERE course_id = ? AND student_key = ? AND rule_key = ? AND period_norm = ?
         """,
@@ -1691,9 +2180,9 @@ def _upsert_alert_row(
             """
             INSERT INTO student_alerts(
                 course_id, student_id, student_key, student_name, rule_key, dimension,
-                severity, period, period_norm, evidence, source_snapshot_id, event_ref,
-                next_action, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
+                severity, period, period_norm, evidence, source_snapshot_id, source_cutoff_iso,
+                event_ref, next_action, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
             """,
             (
                 course_id,
@@ -1707,6 +2196,7 @@ def _upsert_alert_row(
                 period_norm,
                 evidence,
                 snapshot_id,
+                source_cutoff_iso,
                 event_ref,
                 next_action,
                 now,
@@ -1717,28 +2207,36 @@ def _upsert_alert_row(
 
     cur_status = existing["status"]
     new_status = cur_status
+    prev_cutoff_iso = str(existing["source_cutoff_iso"] or "")
     if cur_status == "snoozed":
         sn_iso = _to_iso_cmp(existing["snooze_until"] or "")
         if not sn_iso or today_iso > sn_iso:
             new_status = "open"
     elif cur_status in ("dismissed", "closed"):
-        if existing["event_ref"] != event_ref:
-            # Reopen only if new underlying event count/record surfaced and it wasn't closed with same snapshot evidence
+        # Never automatically reopen docente-resolved alerts during retroactive backfill or same-cutoff recalculation
+        if (
+            not is_backfill_recalc
+            and source_cutoff_iso
+            and prev_cutoff_iso
+            and source_cutoff_iso > prev_cutoff_iso
+            and existing["event_ref"] != event_ref
+        ):
             new_status = "open"
 
     conn.execute(
         """
         UPDATE student_alerts
         SET severity = ?, evidence = ?, source_snapshot_id = COALESCE(?, source_snapshot_id),
+            source_cutoff_iso = CASE WHEN ? != '' THEN ? ELSE source_cutoff_iso END,
             event_ref = ?, status = ?, updated_at = ?
         WHERE id = ?
         """,
-        (severity, evidence, snapshot_id, event_ref, new_status, now, existing["id"]),
+        (severity, evidence, snapshot_id, source_cutoff_iso, source_cutoff_iso, event_ref, new_status, now, existing["id"]),
     )
 
 
-def evaluate_snapshot_alerts(data_dir: str, snapshot_id: int) -> dict[str, Any]:
-    """Evaluate local configurable rules without evaluating missing/ambiguous sources as favorable."""
+def evaluate_snapshot_alerts(data_dir: str, snapshot_id: int, *, is_backfill_recalc: bool = False) -> dict[str, Any]:
+    """Evaluate local configurable rules chronologically without evaluating missing/ambiguous sources as favorable."""
     db_path = ensure_initialized(data_dir)
     today_iso = datetime.now().strftime("%Y-%m-%d")
     created_or_updated = 0
@@ -1759,20 +2257,34 @@ def evaluate_snapshot_alerts(data_dir: str, snapshot_id: int) -> dict[str, Any]:
         course_id = int(snap["course_id"])
         period = str(snap["period"])
         period_norm = str(snap["period_norm"])
+        snap_cutoff_iso = str(snap["cutoff_iso"] or _to_iso_cmp(snap["cutoff"]))
 
-        # Previous compatible snapshot for grade_drop check
-        prev_snap = conn.execute(
+        # Previous compatible snapshot ordered by effective cutoff date (excluding revisions of same cutoff)
+        prev_candidates = conn.execute(
             """
-            SELECT s.id, s.period
+            SELECT s.id, s.period, s.period_norm, s.cutoff, s.cutoff_iso
             FROM snapshots s JOIN courses c ON c.id = s.course_id
-            WHERE s.course_id = ? AND s.id < ? AND c.school_year = ?
-            ORDER BY s.id DESC
+            WHERE s.course_id = ? AND c.school_year = ? AND s.is_latest_revision = 1 AND s.id != ?
+            ORDER BY s.cutoff_iso DESC, s.revision_no DESC, s.id DESC
             """,
-            (course_id, snap["id"], snap["school_year"]),
+            (course_id, snap["school_year"], snap["id"]),
         ).fetchall()
         prev_map: dict[str, float] = {}
         target_fam = _period_family(period)
-        compat_prev = next((p for p in prev_snap if _period_family(p["period"]) == target_fam), None)
+        compat_prev = None
+        for p in prev_candidates:
+            if _period_family(p["period"]) != target_fam:
+                continue
+            if p["period_norm"] == period_norm and str(p["cutoff"] or "").strip() == str(snap["cutoff"] or "").strip():
+                continue
+            p_iso = str(p["cutoff_iso"] or _to_iso_cmp(p["cutoff"]))
+            if snap_cutoff_iso and p_iso:
+                if p_iso < snap_cutoff_iso:
+                    compat_prev = p
+                    break
+            elif int(p["id"]) < int(snap["id"]):
+                compat_prev = p
+                break
         if compat_prev:
             for pr in conn.execute(
                 "SELECT st.student_key, si.grade FROM snapshot_indicators si JOIN students st ON st.id = si.student_id WHERE si.snapshot_id = ?",
@@ -1817,6 +2329,8 @@ def evaluate_snapshot_alerts(data_dir: str, snapshot_id: int) -> dict[str, Any]:
                         snapshot_id=snap["id"],
                         event_ref=f"grade_low:{period_norm}",
                         next_action="Revisar asignaturas descendidas y citar entrevista de apoyo académico.",
+                        source_cutoff_iso=snap_cutoff_iso,
+                        is_backfill_recalc=is_backfill_recalc,
                     )
                     created_or_updated += 1
 
@@ -1846,6 +2360,8 @@ def evaluate_snapshot_alerts(data_dir: str, snapshot_id: int) -> dict[str, Any]:
                         snapshot_id=snap["id"],
                         event_ref=f"subjs_low:{len(low_subjs)}:{period_norm}",
                         next_action="Acordar plan de estudio focalizado en asignaturas críticas.",
+                        source_cutoff_iso=snap_cutoff_iso,
+                        is_backfill_recalc=is_backfill_recalc,
                     )
                     created_or_updated += 1
 
@@ -1869,6 +2385,8 @@ def evaluate_snapshot_alerts(data_dir: str, snapshot_id: int) -> dict[str, Any]:
                         snapshot_id=snap["id"],
                         event_ref=f"drop:{prev_map[skey]:.1f}->{float(row['grade']):.1f}",
                         next_action="Indagar causa de baja reciente en ficha y conversar con el estudiante.",
+                        source_cutoff_iso=snap_cutoff_iso,
+                        is_backfill_recalc=is_backfill_recalc,
                     )
                     created_or_updated += 1
 
@@ -1893,6 +2411,8 @@ def evaluate_snapshot_alerts(data_dir: str, snapshot_id: int) -> dict[str, Any]:
                         snapshot_id=snap["id"],
                         event_ref=f"att_crit:{period_norm}",
                         next_action="Revisar licencias médicas/justificaciones y citar a apoderado por riesgo de asistencia.",
+                        source_cutoff_iso=snap_cutoff_iso,
+                        is_backfill_recalc=is_backfill_recalc,
                     )
                     created_or_updated += 1
                 elif r_ap and r_ap["enabled"] and att < float(r_ap["threshold"]):
@@ -1911,6 +2431,8 @@ def evaluate_snapshot_alerts(data_dir: str, snapshot_id: int) -> dict[str, Any]:
                         snapshot_id=snap["id"],
                         event_ref=f"att_prev:{period_norm}",
                         next_action="Monitorear inasistencias recientes y enviar recordatorio preventivo.",
+                        source_cutoff_iso=snap_cutoff_iso,
+                        is_backfill_recalc=is_backfill_recalc,
                     )
                     created_or_updated += 1
 
@@ -1934,6 +2456,8 @@ def evaluate_snapshot_alerts(data_dir: str, snapshot_id: int) -> dict[str, Any]:
                         snapshot_id=snap["id"],
                         event_ref=f"tardies:{t_cnt}:{period_norm}",
                         next_action="Acordar rutina de llegada puntual con familia/apoderado.",
+                        source_cutoff_iso=snap_cutoff_iso,
+                        is_backfill_recalc=is_backfill_recalc,
                     )
                     created_or_updated += 1
 
@@ -1957,6 +2481,8 @@ def evaluate_snapshot_alerts(data_dir: str, snapshot_id: int) -> dict[str, Any]:
                         snapshot_id=snap["id"],
                         event_ref=f"neg:{neg_cnt}:{period_norm}",
                         next_action="Revisar bitácora en Ficha y programar entrevista formativa.",
+                        source_cutoff_iso=snap_cutoff_iso,
+                        is_backfill_recalc=is_backfill_recalc,
                     )
                     created_or_updated += 1
 
@@ -1984,6 +2510,8 @@ def evaluate_snapshot_alerts(data_dir: str, snapshot_id: int) -> dict[str, Any]:
                         snapshot_id=snap["id"],
                         event_ref=f"comp_overdue:{cr['id']}:{cr['due_date']}",
                         next_action="Registrar resultado en Ficha o reprogramar compromiso.",
+                        source_cutoff_iso=snap_cutoff_iso,
+                        is_backfill_recalc=is_backfill_recalc,
                     )
                     created_or_updated += 1
 
@@ -1993,8 +2521,8 @@ def evaluate_snapshot_alerts(data_dir: str, snapshot_id: int) -> dict[str, Any]:
 def update_alert_status(
     data_dir: str,
     alert_id: int,
+    action: str = "",
     *,
-    action: str,
     reason: str = "",
     snooze_until: str = "",
     resolution_note: str = "",
@@ -2051,15 +2579,6 @@ def _resolve_student_and_course(
     student_name: str,
     course_name: str = "",
 ) -> tuple[int | None, int | None, str, str]:
-    st_row = None
-    if student_key.strip():
-        st_row = conn.execute("SELECT * FROM students WHERE student_key = ?", (student_key.strip(),)).fetchone()
-    if not st_row and student_name.strip():
-        st_row = conn.execute("SELECT * FROM students WHERE name_norm = ?", (lirmi_exports.norm_name(student_name),)).fetchone()
-    sid = int(st_row["id"]) if st_row else None
-    skey = str(st_row["student_key"]) if st_row else (student_key.strip() or f"name:{lirmi_exports.norm_name(student_name)}")
-    sname = str(st_row["canonical_name"]) if st_row else student_name.strip()
-
     cid: int | None = None
     if course_name.strip():
         c = conn.execute(
@@ -2068,6 +2587,56 @@ def _resolve_student_and_course(
         ).fetchone()
         if c:
             cid = int(c["id"])
+
+    st_row = None
+    if student_key.strip():
+        sk = student_key.strip()
+        if cid is not None:
+            st_row = conn.execute(
+                """
+                SELECT st.* FROM students st
+                LEFT JOIN enrollments e ON e.student_id = st.id AND e.course_id = ?
+                WHERE (st.student_key = ? OR st.alias_key = ?)
+                  AND (e.course_id = ? OR st.course_id = ? OR st.run_hash != '')
+                ORDER BY CASE WHEN e.course_id = ? THEN 0 ELSE 1 END, st.id DESC LIMIT 1
+                """,
+                (cid, sk, sk, cid, cid, cid),
+            ).fetchone()
+        if not st_row:
+            st_row = conn.execute(
+                "SELECT * FROM students WHERE student_key = ? OR alias_key = ? ORDER BY id DESC LIMIT 1",
+                (sk, sk),
+            ).fetchone()
+    if not st_row and student_name.strip():
+        n_norm = lirmi_exports.norm_name(student_name)
+        cands = conn.execute("SELECT * FROM students WHERE name_norm = ?", (n_norm,)).fetchall()
+        if len(cands) == 1:
+            st_row = cands[0]
+        elif len(cands) > 1:
+            if cid is not None:
+                in_course = [
+                    c
+                    for c in cands
+                    if conn.execute(
+                        "SELECT 1 FROM enrollments WHERE student_id = ? AND course_id = ?",
+                        (c["id"], cid),
+                    ).fetchone()
+                ]
+                if len(in_course) == 1:
+                    st_row = in_course[0]
+                elif len(in_course) > 1:
+                    raise ValueError(
+                        f"Identidad ambigua para '{student_name}' en el curso seleccionado; abre su Ficha Integral o usa student_key explícito."
+                    )
+            else:
+                raise ValueError(
+                    f"Existen múltiples registros para '{student_name}'; especifica curso o student_key."
+                )
+
+    sid = int(st_row["id"]) if st_row else None
+    skey = str(st_row["student_key"]) if st_row else (student_key.strip() or f"name:{lirmi_exports.norm_name(student_name)}")
+    sname = str(st_row["canonical_name"]) if st_row else student_name.strip()
+
     if cid is None and sid is not None:
         e = conn.execute("SELECT course_id FROM enrollments WHERE student_id = ? ORDER BY last_seen_at DESC LIMIT 1", (sid,)).fetchone()
         if e:
@@ -2353,7 +2922,7 @@ def get_mi_jefatura_hoy(data_dir: str, course_name: str = "") -> dict[str, Any]:
             "rules": DEFAULT_ALERT_RULES,
         }
 
-    snaps = list_snapshots(data_dir, course_name=course_name, limit=2)
+    snaps = list_snapshots(data_dir, course_name=course_name, limit=4, include_revisions=False)
     if snaps:
         evaluate_snapshot_alerts(data_dir, snaps[0]["id"])
 
@@ -2480,7 +3049,19 @@ def get_mi_jefatura_hoy(data_dir: str, course_name: str = "") -> dict[str, Any]:
     recent_improvements: list[dict[str, Any]] = []
     recent_drops: list[dict[str, Any]] = []
     if len(snaps) >= 2:
-        comp = compare_snapshots(data_dir, snaps[1]["id"], snaps[0]["id"])
+        newest = snaps[0]
+        newest_fam = _period_family(newest["period"])
+        prev_compat = next(
+            (
+                s
+                for s in snaps[1:]
+                if s["school_year"] == newest["school_year"]
+                and _period_family(s["period"]) == newest_fam
+                and not (s["period"] == newest["period"] and s["cutoff"] == newest["cutoff"])
+            ),
+            None,
+        )
+        comp = compare_snapshots(data_dir, prev_compat["id"], newest["id"]) if prev_compat else {}
         if comp.get("compatible"):
             for d in comp.get("student_deltas") or []:
                 gd = d.get("grade_delta")
@@ -2502,4 +3083,386 @@ def get_mi_jefatura_hoy(data_dir: str, course_name: str = "") -> dict[str, Any]:
         "recent_improvements": recent_improvements[:8],
         "recent_drops": recent_drops[:8],
         "rules": get_alert_rules(data_dir),
+        "dimension_references": get_dimension_references(data_dir, course_name=course_name),
+        "ambiguous_events": list_ambiguous_events(data_dir, course_name=course_name),
     }
+
+
+def get_dimension_references(
+    data_dir: str,
+    *,
+    course_name: str = "",
+    school_year: int | None = None,
+) -> dict[str, Any]:
+    """Resolve the latest integral snapshot independently from the latest valid reference per dimension."""
+    db_path = get_db_path(data_dir)
+    empty = {
+        "latest_integral": None,
+        "dimensions": {"grades": None, "attendance": None, "annotations": None, "tardies": None},
+    }
+    if not db_path.is_file():
+        return empty
+
+    snaps = list_snapshots(data_dir, course_name=course_name, school_year=school_year, limit=80, include_revisions=False)
+    if not snaps:
+        return empty
+
+    latest_integral = next((s for s in snaps if not s["is_partial"]), None)
+    dim_map: dict[str, dict[str, Any] | None] = {
+        "grades": None,
+        "attendance": None,
+        "annotations": None,
+        "tardies": None,
+    }
+    dim_source_keys = {
+        "grades": ("calificaciones",),
+        "attendance": ("asistencia_estudiantes", "asistencia_cursos"),
+        "annotations": ("registros_cursos",),
+        "tardies": ("atrasos_estudiantes", "atrasos_cursos"),
+    }
+
+    with _connect(db_path) as conn:
+        for s in snaps:
+            src_by_key = {src["source_key"]: src for src in (s.get("sources") or [])}
+            for dim, keys in dim_source_keys.items():
+                if dim_map[dim] is not None:
+                    continue
+                matched_src = next(
+                    (src_by_key[k] for k in keys if k in src_by_key and src_by_key[k]["status"] == "ok"),
+                    None,
+                )
+                has_val = False
+                if matched_src:
+                    has_val = True
+                elif dim == "grades" and s.get("classGrade") is not None:
+                    has_val = True
+                elif dim == "attendance" and s.get("classAttendance") is not None:
+                    # Only if attendance provenance isn't source_missing
+                    chk = conn.execute(
+                        "SELECT 1 FROM snapshot_indicators WHERE snapshot_id = ? AND attendance IS NOT NULL LIMIT 1",
+                        (s["id"],),
+                    ).fetchone()
+                    has_val = bool(chk)
+                elif dim == "annotations" and (s.get("positive") is not None or s.get("negative") is not None):
+                    has_val = True
+                elif dim == "tardies":
+                    chk_t = conn.execute(
+                        "SELECT 1 FROM snapshot_indicators WHERE snapshot_id = ? AND tardies IS NOT NULL LIMIT 1",
+                        (s["id"],),
+                    ).fetchone()
+                    has_val = bool(chk_t)
+
+                if has_val:
+                    dim_map[dim] = {
+                        "snapshot_id": s["id"],
+                        "cutoff": s["cutoff"],
+                        "period": s["period"],
+                        "source_label": s["source_label"],
+                        "is_partial": s["is_partial"],
+                    }
+
+    return {"latest_integral": latest_integral, "dimensions": dim_map}
+
+
+def list_ambiguous_events(
+    data_dir: str,
+    *,
+    snapshot_id: int | None = None,
+    course_name: str = "",
+) -> list[dict[str, Any]]:
+    db_path = get_db_path(data_dir)
+    if not db_path.is_file():
+        return []
+    with _connect(db_path) as conn:
+        sql = """
+            SELECT ev.id, ev.snapshot_id, ev.student_id, ev.student_name, ev.run_hash,
+                   ev.link_status, ev.candidate_ids_json, ev.event_kind, ev.event_date,
+                   ev.category, ev.title, ev.detail, s.cutoff, s.period, c.course_name, c.id AS course_id
+            FROM snapshot_events ev
+            JOIN snapshots s ON s.id = ev.snapshot_id
+            JOIN courses c ON c.id = s.course_id
+            WHERE ev.link_status IN ('ambiguous', 'unlinked') AND s.is_latest_revision = 1
+        """
+        params: list[Any] = []
+        if snapshot_id is not None:
+            sql += " AND ev.snapshot_id = ?"
+            params.append(int(snapshot_id))
+        if course_name.strip():
+            sql += " AND c.course_norm = ?"
+            params.append(lirmi_exports.norm_text(course_name))
+        sql += " ORDER BY ev.id DESC LIMIT 60"
+        rows = conn.execute(sql, params).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            cand_ids = json.loads(r["candidate_ids_json"] or "[]")
+            cands: list[dict[str, Any]] = []
+            if cand_ids:
+                placeholders = ",".join("?" for _ in cand_ids)
+                st_cands = conn.execute(
+                    f"""
+                    SELECT st.id, st.student_key, st.canonical_name, e.n_lista
+                    FROM students st
+                    LEFT JOIN enrollments e ON e.student_id = st.id AND e.course_id = ?
+                    WHERE st.id IN ({placeholders})
+                    ORDER BY COALESCE(e.n_lista, 9999), st.id
+                    """,
+                    [r["course_id"], *cand_ids],
+                ).fetchall()
+                cands = [dict(c) for c in st_cands]
+            else:
+                st_all = conn.execute(
+                    """
+                    SELECT st.id, st.student_key, st.canonical_name, e.n_lista
+                    FROM enrollments e JOIN students st ON st.id = e.student_id
+                    WHERE e.course_id = ?
+                    ORDER BY COALESCE(e.n_lista, 9999), st.canonical_name
+                    """,
+                    (r["course_id"],),
+                ).fetchall()
+                cands = [dict(c) for c in st_all]
+            out.append(
+                {
+                    "id": r["id"],
+                    "snapshot_id": r["snapshot_id"],
+                    "course": r["course_name"],
+                    "period": r["period"],
+                    "cutoff": r["cutoff"],
+                    "student_name": r["student_name"],
+                    "link_status": r["link_status"],
+                    "event_kind": r["event_kind"],
+                    "event_date": r["event_date"],
+                    "title": r["title"],
+                    "detail": r["detail"],
+                    "candidates": cands,
+                }
+            )
+        return out
+
+
+def rectify_event_link(
+    data_dir: str,
+    event_id: int,
+    *,
+    student_key: str = "",
+    student_id: int | None = None,
+    reason: str = "",
+) -> dict[str, Any]:
+    if not reason.strip():
+        raise ValueError("Debes indicar un motivo verificable para rectificar el vínculo.")
+    db_path = ensure_initialized(data_dir)
+    now = _now_iso()
+    with _connect(db_path) as conn:
+        ev = conn.execute("SELECT * FROM snapshot_events WHERE id = ?", (int(event_id),)).fetchone()
+        if not ev:
+            raise ValueError(f"No se encontró el evento #{event_id}.")
+        target = None
+        if student_id is not None:
+            target = conn.execute("SELECT * FROM students WHERE id = ?", (int(student_id),)).fetchone()
+        elif student_key.strip():
+            target = conn.execute(
+                "SELECT * FROM students WHERE student_key = ? OR alias_key = ? ORDER BY id DESC LIMIT 1",
+                (student_key.strip(), student_key.strip()),
+            ).fetchone()
+        if not target:
+            raise ValueError("No se encontró el estudiante destino para rectificar el vínculo.")
+
+        old_sid = ev["student_id"]
+        new_sid = int(target["id"])
+        conn.execute(
+            """
+            UPDATE snapshot_events
+            SET student_id = ?, link_status = 'rectified', rectified_note = ?
+            WHERE id = ?
+            """,
+            (new_sid, reason.strip(), int(event_id)),
+        )
+        conn.execute(
+            """
+            INSERT INTO snapshot_link_audit(event_id, old_student_id, new_student_id, reason, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (int(event_id), old_sid, new_sid, reason.strip(), now),
+        )
+        return {
+            "event_id": int(event_id),
+            "old_student_id": old_sid,
+            "new_student_id": new_sid,
+            "student_key": target["student_key"],
+            "student_name": target["canonical_name"],
+            "reason": reason.strip(),
+        }
+
+
+def get_storage_summary(data_dir: str, out_dir: str = "") -> dict[str, Any]:
+    d_path = Path(data_dir)
+    db_path = get_db_path(data_dir)
+    bdir = get_backups_dir(data_dir)
+    sync_dir = d_path / "cdp_latest_exports"
+    db_bytes = db_path.stat().st_size if db_path.is_file() else 0
+    dl_files = list(sync_dir.glob("*.xlsx")) if sync_dir.is_dir() else []
+    dl_bytes = sum(p.stat().st_size for p in dl_files)
+    bak_files = [p for p in bdir.iterdir() if p.is_file()] if bdir.is_dir() else []
+    bak_bytes = sum(p.stat().st_size for p in bak_files)
+
+    courses: list[dict[str, Any]] = []
+    years: list[dict[str, Any]] = []
+    if db_path.is_file():
+        with _connect(db_path) as conn:
+            c_rows = conn.execute(
+                """
+                SELECT c.id, c.course_name, c.school_year, c.archived,
+                       (SELECT COUNT(*) FROM snapshots s WHERE s.course_id = c.id) AS snap_count,
+                       (SELECT COUNT(*) FROM enrollments e WHERE e.course_id = c.id) AS enr_count
+                FROM courses c
+                ORDER BY c.school_year DESC, c.course_name ASC
+                """
+            ).fetchall()
+            courses = [dict(r) for r in c_rows]
+            y_rows = conn.execute(
+                """
+                SELECT c.school_year,
+                       COUNT(DISTINCT c.id) AS course_count,
+                       COUNT(s.id) AS snap_count,
+                       MIN(c.archived) AS all_archived
+                FROM courses c
+                LEFT JOIN snapshots s ON s.course_id = c.id
+                GROUP BY c.school_year
+                ORDER BY c.school_year DESC
+                """
+            ).fetchall()
+            years = [dict(r) for r in y_rows]
+
+    exports: list[dict[str, Any]] = []
+    if out_dir and os.path.isdir(out_dir):
+        for root_p, _dirs, files in os.walk(out_dir):
+            for fn in files:
+                if fn.lower().endswith((".pptx", ".docx", ".pdf")):
+                    fp = Path(root_p) / fn
+                    exports.append(
+                        {
+                            "name": fn,
+                            "path": str(fp),
+                            "size_kb": round(fp.stat().st_size / 1024, 1),
+                            "modified": datetime.fromtimestamp(fp.stat().st_mtime).strftime("%d-%m-%Y %H:%M"),
+                        }
+                    )
+        exports.sort(key=lambda x: x["modified"], reverse=True)
+
+    return {
+        "db_kb": round(db_bytes / 1024, 1),
+        "downloads_kb": round(dl_bytes / 1024, 1),
+        "downloads_count": len(dl_files),
+        "backups_kb": round(bak_bytes / 1024, 1),
+        "backups_count": len(bak_files),
+        "courses": courses,
+        "years": years,
+        "exports": exports[:40],
+        "backups": [
+            {
+                "name": p.name,
+                "path": str(p),
+                "size_kb": round(p.stat().st_size / 1024, 1),
+                "modified": datetime.fromtimestamp(p.stat().st_mtime).strftime("%d-%m-%Y %H:%M"),
+            }
+            for p in sorted(bak_files, key=lambda x: x.stat().st_mtime, reverse=True)[:30]
+        ],
+    }
+
+
+def admin_manage_storage(
+    data_dir: str,
+    *,
+    action: str,
+    target_id: str = "",
+    target_year: int | None = None,
+    out_dir: str = "",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Safely inspect impact (dry_run) or archive/delete snapshots, courses, years, backups, or exports."""
+    act = action.strip().lower()
+    db_path = get_db_path(data_dir)
+    preview = ""
+    details_out: dict[str, Any] = {"action": act, "dry_run": dry_run}
+
+    if act == "archive_year":
+        yr = int(target_year or target_id)
+        if not db_path.is_file():
+            raise FileNotFoundError("No existe base de historial.")
+        with _connect(db_path) as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM courses WHERE school_year = ?", (yr,)).fetchone()[0]
+            preview = f"Se archivará(n) {cnt} curso(s) del año {yr} conservando cortes, fichas y documentos editados."
+            if not dry_run:
+                conn.execute("UPDATE courses SET archived = 1 WHERE school_year = ?", (yr,))
+        return {**details_out, "message": preview}
+
+    if act == "delete_snapshot":
+        sid = int(target_id)
+        if not db_path.is_file():
+            raise FileNotFoundError("No existe base de historial.")
+        with _connect(db_path) as conn:
+            s = conn.execute("SELECT id, course_id, period_norm, cutoff, is_latest_revision FROM snapshots WHERE id = ?", (sid,)).fetchone()
+            if not s:
+                raise ValueError(f"No existe el corte #{sid}.")
+            preview = f"Se eliminará el corte #{sid} ({s['cutoff']}); sus documentos PPTX y entrevistas locales se conservarán."
+            if not dry_run:
+                create_backup(data_dir, reason=f"pre_del_snap_{sid}")
+                conn.execute("DELETE FROM snapshots WHERE id = ?", (sid,))
+                if s["is_latest_revision"]:
+                    latest_left = conn.execute(
+                        "SELECT id FROM snapshots WHERE course_id = ? AND period_norm = ? AND cutoff = ? ORDER BY revision_no DESC, id DESC LIMIT 1",
+                        (s["course_id"], s["period_norm"], s["cutoff"]),
+                    ).fetchone()
+                    if latest_left:
+                        conn.execute("UPDATE snapshots SET is_latest_revision = 1 WHERE id = ?", (latest_left["id"],))
+        return {**details_out, "message": preview}
+
+    if act == "delete_course":
+        cid = int(target_id)
+        if not db_path.is_file():
+            raise FileNotFoundError("No existe base de historial.")
+        with _connect(db_path) as conn:
+            c = conn.execute("SELECT course_name, school_year FROM courses WHERE id = ?", (cid,)).fetchone()
+            if not c:
+                raise ValueError(f"No existe el curso #{cid}.")
+            scnt = conn.execute("SELECT COUNT(*) FROM snapshots WHERE course_id = ?", (cid,)).fetchone()[0]
+            preview = f"Se creará respaldo SQLite y se eliminará '{c['course_name']}' ({c['school_year']}) con {scnt} corte(s). Documentos externos en Salidas no se borran."
+            if not dry_run:
+                create_backup(data_dir, reason=f"pre_del_course_{cid}")
+                conn.execute("DELETE FROM courses WHERE id = ?", (cid,))
+        return {**details_out, "message": preview}
+
+    if act == "delete_year":
+        yr = int(target_year or target_id)
+        if not db_path.is_file():
+            raise FileNotFoundError("No existe base de historial.")
+        with _connect(db_path) as conn:
+            ccnt = conn.execute("SELECT COUNT(*) FROM courses WHERE school_year = ?", (yr,)).fetchone()[0]
+            preview = f"Se creará respaldo SQLite y se eliminarán {ccnt} curso(s) del año {yr} en SQLite. Documentos en Salidas se conservan."
+            if not dry_run:
+                create_backup(data_dir, reason=f"pre_del_year_{yr}")
+                conn.execute("DELETE FROM courses WHERE school_year = ?", (yr,))
+        return {**details_out, "message": preview}
+
+    if act == "delete_backup":
+        bp = Path(target_id).resolve()
+        bdir = get_backups_dir(data_dir).resolve()
+        if bdir not in bp.parents or not bp.is_file():
+            raise ValueError("Solo se pueden eliminar respaldos dentro de la carpeta protegida de backups.")
+        preview = f"Se eliminará el respaldo {bp.name} ({round(bp.stat().st_size / 1024, 1)} KB)."
+        if not dry_run:
+            bp.unlink()
+        return {**details_out, "message": preview}
+
+    if act == "delete_export":
+        if not out_dir:
+            raise ValueError("Debes indicar carpeta de salidas autorizada.")
+        ep = Path(target_id).resolve()
+        odir = Path(out_dir).resolve()
+        if odir not in ep.parents or not ep.is_file():
+            raise ValueError("Solo se pueden eliminar archivos dentro de tu carpeta de salidas configurada.")
+        preview = f"Se eliminará el archivo exportado {ep.name}."
+        if not dry_run:
+            ep.unlink()
+        return {**details_out, "message": preview}
+
+    raise ValueError(f"Acción de administración desconocida: {action}")
