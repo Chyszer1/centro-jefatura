@@ -180,6 +180,10 @@ class TestCentroJefatura(unittest.TestCase):
                 else:
                     os.environ["CENTRO_JEFATURA_UPDATE_MANIFEST_URL"] = old_env
 
+        # Ensure arguments containing spaces (like AppData\Local\Centro Jefatura\data) stay properly quoted
+        arg_line = updater._format_ps_arg_line(["--data-dir", r"C:\Users\Demo\AppData\Local\Centro Jefatura\data"])
+        self.assertEqual(arg_line, '--data-dir "C:\\Users\\Demo\\AppData\\Local\\Centro Jefatura\\data"')
+
     def test_standalone_server_endpoints(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             old_data = app_server.DATA_DIR

@@ -258,6 +258,11 @@ def _validate_zip_package(zip_path: Path) -> None:
             raise ValueError("El paquete ZIP no contiene un ejecutable o servidor válido de Centro Jefatura.")
 
 
+def _format_ps_arg_line(launch_args: list[str]) -> str:
+    """Format process arguments as a single properly quoted Windows command-line string for Start-Process."""
+    return subprocess.list2cmdline([str(a) for a in launch_args])
+
+
 def _spawn_swap_script(
     script_path: Path,
     app_dir: Path,
@@ -271,7 +276,7 @@ def _spawn_swap_script(
     launch_args: list[str],
     is_rollback: bool = False,
 ) -> None:
-    args_ps = ", ".join("'" + a.replace("'", "''") + "'" for a in launch_args)
+    arg_line_ps = _format_ps_arg_line(launch_args).replace("'", "''")
     ps_script = f"""
 $ErrorActionPreference = 'Stop'
 $logFile = '{str(script_path.with_suffix(".log")).replace("'", "''")}'
@@ -285,7 +290,7 @@ $backupDir = '{str(backup_app_dir).replace("'", "''")}'
 $statusFile = '{str(status_file).replace("'", "''")}'
 $dataDir = '{str(data_dir).replace("'", "''")}'
 $launchExe = '{launch_exe.replace("'", "''")}'
-$launchArgs = @({args_ps})
+$launchArgLine = '{arg_line_ps}'
 $isRollback = ${str(is_rollback).lower()}
 
 Log "Starting swap oldPid=$oldPid isRollback=$isRollback appDir=$appDir newDir=$newDir"
@@ -325,10 +330,11 @@ try {{
     Copy-Tree $newDir $appDir
     Log "Copied new app into $appDir"
 
-    if ($launchArgs.Count -gt 0) {{
-        Start-Process -FilePath $launchExe -ArgumentList $launchArgs -WorkingDirectory $appDir -WindowStyle Hidden | Out-Null
+    $launchedProc = $null
+    if (-not [string]::IsNullOrWhiteSpace($launchArgLine)) {{
+        $launchedProc = Start-Process -FilePath $launchExe -ArgumentList $launchArgLine -WorkingDirectory $appDir -WindowStyle Hidden -PassThru
     }} else {{
-        Start-Process -FilePath $launchExe -WorkingDirectory $appDir -WindowStyle Hidden | Out-Null
+        $launchedProc = Start-Process -FilePath $launchExe -WorkingDirectory $appDir -WindowStyle Hidden -PassThru
     }}
     Log "Launched $launchExe"
 
@@ -368,9 +374,13 @@ try {{
     Log "ERROR: $errMsg"
     if (-not $isRollback -and (Test-Path -LiteralPath $backupDir)) {{
         try {{
+            if ($launchedProc -and -not $launchedProc.HasExited) {{
+                Stop-Process -Id $launchedProc.Id -Force -ErrorAction SilentlyContinue
+                Start-Sleep -Milliseconds 500
+            }}
             Copy-Tree $backupDir $appDir
-            if ($launchArgs.Count -gt 0) {{
-                Start-Process -FilePath $launchExe -ArgumentList $launchArgs -WorkingDirectory $appDir -WindowStyle Hidden | Out-Null
+            if (-not [string]::IsNullOrWhiteSpace($launchArgLine)) {{
+                Start-Process -FilePath $launchExe -ArgumentList $launchArgLine -WorkingDirectory $appDir -WindowStyle Hidden | Out-Null
             }} else {{
                 Start-Process -FilePath $launchExe -WorkingDirectory $appDir -WindowStyle Hidden | Out-Null
             }}
