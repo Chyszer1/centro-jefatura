@@ -174,6 +174,7 @@ def _default_settings() -> dict[str, Any]:
         "s1_start": f"04-03-{cur_year}",
         "s1_end": f"03-07-{cur_year}",
         "s2_start": f"27-07-{cur_year}",
+        "s2_end": f"18-12-{cur_year}",
         "inactivity_minutes": 0,
         "courses_catalog": lirmi_exports.DEFAULT_COURSES_CATALOG,
     }
@@ -527,6 +528,7 @@ def _dashboard_payload(out_dir: str = "") -> dict[str, Any]:
             "s1_start": settings.get("s1_start", f"04-03-{datetime.now().year}"),
             "s1_end": settings.get("s1_end", f"03-07-{datetime.now().year}"),
             "s2_start": settings.get("s2_start", f"27-07-{datetime.now().year}"),
+            "s2_end": settings.get("s2_end", f"18-12-{datetime.now().year}"),
             "inactivity_minutes": int(settings.get("inactivity_minutes") or 0),
         },
         "courses_catalog": settings.get("courses_catalog") or lirmi_exports.DEFAULT_COURSES_CATALOG,
@@ -538,6 +540,17 @@ def _dashboard_payload(out_dir: str = "") -> dict[str, Any]:
         "report_versions": report_versions,
         "db_backups": db_backups,
         "active_jefatura": active_jefatura,
+        "pedagogical": history_db.get_pedagogical_analytics(
+            DATA_DIR,
+            snapshot_id=state.get("snapshot_id") if (state and not state.get("is_demo")) else None,
+            course_name=course_hint,
+        ),
+        "attendance_simulation": history_db.simulate_attendance_projection(
+            DATA_DIR,
+            snapshot_id=state.get("snapshot_id") if (state and not state.get("is_demo")) else None,
+            course_name=course_hint,
+            s2_end=str(settings.get("s2_end") or f"18-12-{int(settings.get('school_year') or datetime.now().year)}"),
+        ),
         "storage_summary": history_db.get_storage_summary(DATA_DIR, out_dir=resolved_out),
         "current_snapshot_id": state.get("snapshot_id") if state else None,
         "app_version": version.APP_VERSION,
@@ -679,6 +692,7 @@ def save_school_config(
     s1_start: str = "",
     s1_end: str = "",
     s2_start: str = "",
+    s2_end: str = "",
     inactivity_minutes: int | None = None,
     courses_catalog: list[dict[str, Any]] | None = None,
 ) -> CallToolResult:
@@ -687,21 +701,26 @@ def save_school_config(
     s1s = s1_start.strip() or f"04-03-{yr}"
     s1e = s1_end.strip() or f"03-07-{yr}"
     s2s = s2_start.strip() or f"27-07-{yr}"
+    s2e = s2_end.strip() or str(cur.get("s2_end") or f"18-12-{yr}")
     dt_s1s = jefatura_cdp_sync._parse_date_dmy_or_iso(s1s)
     dt_s1e = jefatura_cdp_sync._parse_date_dmy_or_iso(s1e)
     dt_s2s = jefatura_cdp_sync._parse_date_dmy_or_iso(s2s)
-    if not (dt_s1s and dt_s1e and dt_s2s):
+    dt_s2e = jefatura_cdp_sync._parse_date_dmy_or_iso(s2e)
+    if not (dt_s1s and dt_s1e and dt_s2s and dt_s2e):
         raise ValueError("Formato de fecha inválido en calendario escolar (usa DD-MM-AAAA).")
     if dt_s1s > dt_s1e:
         raise ValueError("El inicio del 1° semestre debe ser anterior o igual al término del 1° semestre.")
     if dt_s1e >= dt_s2s:
         raise ValueError("El inicio del 2° semestre debe ser posterior al cierre del 1° semestre.")
+    if dt_s2s > dt_s2e:
+        raise ValueError("El cierre del 2° semestre / año debe ser posterior o igual al inicio del 2° semestre.")
 
     updates: dict[str, Any] = {
         "school_year": yr,
         "s1_start": dt_s1s.strftime("%d-%m-%Y"),
         "s1_end": dt_s1e.strftime("%d-%m-%Y"),
         "s2_start": dt_s2s.strftime("%d-%m-%Y"),
+        "s2_end": dt_s2e.strftime("%d-%m-%Y"),
     }
     if school_name.strip():
         updates["school_name"] = school_name.strip()[:120]
@@ -1501,6 +1520,147 @@ def update_referral_status(
     dash["updated_referral"] = rf
     return CallToolResult(
         content=[TextContent(type="text", text=f"Derivación #{referral_id} → {rf['status']}.")],
+        structuredContent=dash,
+    )
+
+
+@mcp.tool(name="simulate_attendance_projection", title="Simular proyección de asistencia (no oficial)", meta={"ui": {"visibility": ["app"]}})
+def simulate_attendance_projection(
+    snapshot_id: int | None = None,
+    course_name: str = "",
+    target_pct: float = 85.0,
+    remaining_days: int | None = None,
+    s2_end: str = "",
+) -> CallToolResult:
+    settings = _load_settings()
+    st = _load_state()
+    c_hint = course_name.strip() or ((st.get("report") or {}).get("course", "") if (st and not st.get("is_demo")) else "")
+    s2e = s2_end.strip() or str(settings.get("s2_end") or "")
+    sim = history_db.simulate_attendance_projection(
+        DATA_DIR,
+        snapshot_id=snapshot_id if snapshot_id is not None else (st.get("snapshot_id") if (st and not st.get("is_demo")) else None),
+        course_name=c_hint,
+        target_pct=target_pct,
+        remaining_days=remaining_days,
+        s2_end=s2e,
+    )
+    return CallToolResult(
+        content=[TextContent(type="text", text="Simulación referencial calculada sin modificar asistencia oficial.")],
+        structuredContent={"simulation": sim},
+    )
+
+
+@mcp.tool(name="suggest_recognitions", title="Calcular sugerencias de reconocimiento", meta={"ui": {"visibility": ["app"]}})
+def suggest_recognitions(
+    snapshot_id: int | None = None,
+    baseline_snapshot_id: int | None = None,
+    course_name: str = "",
+) -> CallToolResult:
+    st = _load_state()
+    c_hint = course_name.strip() or ((st.get("report") or {}).get("course", "") if (st and not st.get("is_demo")) else "")
+    sid = snapshot_id if snapshot_id is not None else (st.get("snapshot_id") if (st and not st.get("is_demo")) else None)
+    res = history_db.suggest_recognitions(
+        DATA_DIR,
+        snapshot_id=sid,
+        baseline_snapshot_id=baseline_snapshot_id,
+        course_name=c_hint,
+    )
+    dash = _dashboard_payload()
+    dash["recognitions_result"] = res
+    msg = res.get("progress_blocked_reason") or f"{len(res.get('items') or [])} reconocimiento(s) listos para revisión."
+    return CallToolResult(content=[TextContent(type="text", text=msg)], structuredContent=dash)
+
+
+@mcp.tool(name="save_student_recognition", title="Guardar reconocimiento manual docente", meta={"ui": {"visibility": ["app"]}})
+def save_student_recognition(
+    student_name: str,
+    basis_summary: str,
+    student_key: str = "",
+    course_name: str = "",
+    snapshot_id: int | None = None,
+    category: str = "seleccion_docente",
+    note: str = "",
+) -> CallToolResult:
+    st = _load_state()
+    sid = snapshot_id if snapshot_id is not None else (st.get("snapshot_id") if (st and not st.get("is_demo")) else None)
+    c_hint = course_name.strip() or ((st.get("report") or {}).get("course", "") if (st and not st.get("is_demo")) else "")
+    rec = history_db.save_student_recognition(
+        DATA_DIR,
+        student_key=student_key,
+        student_name=student_name,
+        course_name=c_hint,
+        snapshot_id=sid,
+        category=category,
+        basis_summary=basis_summary,
+        note=note,
+    )
+    dash = _dashboard_payload()
+    dash["saved_recognition"] = rec
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Reconocimiento registrado para {rec['student_name']}.")],
+        structuredContent=dash,
+    )
+
+
+@mcp.tool(name="update_recognition_status", title="Confirmar o descartar reconocimiento", meta={"ui": {"visibility": ["app"]}})
+def update_recognition_status(recognition_id: int, status: str, note: str = "") -> CallToolResult:
+    rec = history_db.update_recognition_status(DATA_DIR, recognition_id, status=status, note=note)
+    dash = _dashboard_payload()
+    dash["updated_recognition"] = rec
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Reconocimiento #{recognition_id} → {rec['status']}.")],
+        structuredContent=dash,
+    )
+
+
+@mcp.tool(name="save_course_goal", title="Registrar meta colectiva o actividad de orientación", meta={"ui": {"visibility": ["app"]}})
+def save_course_goal(
+    title: str,
+    course_name: str = "",
+    category: str = "meta_colectiva",
+    target_description: str = "",
+    activity_plan: str = "",
+    next_review_date: str = "",
+    meeting_snapshot_id: int | None = None,
+) -> CallToolResult:
+    st = _load_state()
+    c_hint = course_name.strip() or ((st.get("report") or {}).get("course", "") if (st and not st.get("is_demo")) else "")
+    goal = history_db.save_course_goal(
+        DATA_DIR,
+        title=title,
+        course_name=c_hint,
+        category=category,
+        target_description=target_description,
+        activity_plan=activity_plan,
+        next_review_date=next_review_date,
+        meeting_snapshot_id=meeting_snapshot_id,
+    )
+    dash = _dashboard_payload()
+    dash["saved_goal"] = goal
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Meta '{goal['title']}' guardada.")],
+        structuredContent=dash,
+    )
+
+
+@mcp.tool(name="update_course_goal", title="Actualizar estado de meta colectiva", meta={"ui": {"visibility": ["app"]}})
+def update_course_goal(
+    goal_id: int,
+    status: str = "",
+    review_note: str = "",
+    next_review_date: str = "",
+) -> CallToolResult:
+    goal = history_db.update_course_goal(
+        DATA_DIR,
+        goal_id,
+        status=status,
+        review_note=review_note,
+        next_review_date=next_review_date,
+    )
+    dash = _dashboard_payload()
+    dash["updated_goal"] = goal
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Meta #{goal_id} → {goal['status']}.")],
         structuredContent=dash,
     )
 

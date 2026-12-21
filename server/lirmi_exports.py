@@ -1279,8 +1279,9 @@ def build_jefatura_bundle(
             }
 
         inas_n = abs_counts["absences"]
-        dt_st = _resolve_student_dt(att_val, inas_n, class_dt) if (inas_detail and inas_n is not None) else None
+        dt_st = _resolve_student_dt(att_val, inas_n, class_dt) if (att_val is not None and inas_detail and inas_n is not None) else None
         att_days = max(0, dt_st - inas_n) if (dt_st is not None and inas_n is not None) else None
+        days_origin = "reconstructed_from_pct_and_absences" if (dt_st is not None and att_days is not None) else "missing"
 
         att_with_med: float | None = None
         att_with_just: float | None = None
@@ -1359,6 +1360,7 @@ def build_jefatura_bundle(
                 "att_status_kind": att_kind,
                 "working_days": dt_st,
                 "attended_days": att_days,
+                "working_days_origin": days_origin,
                 "absences": abs_counts["absences"],
                 "absences_status": abs_kind,
                 "medical_leaves": abs_counts["medical_leaves"],
@@ -1521,6 +1523,7 @@ def build_jefatura_bundle(
         pct_with_just = round(min(100.0, 100.0 * (sum_att_days + sum_just_total) / sum_dt), 1)
         attendance_summary = {
             "class_working_days": class_dt,
+            "working_days_origin": "reconstructed_from_pct_and_absences" if class_dt else "missing",
             "total_student_days": sum_dt,
             "total_attended_days": sum_att_days,
             "total_absences": sum_abs,

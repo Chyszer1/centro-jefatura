@@ -196,6 +196,7 @@ interface SchoolConfig {
   s1_start: string;
   s1_end: string;
   s2_start: string;
+  s2_end?: string;
   inactivity_minutes: number;
 }
 
@@ -551,6 +552,136 @@ interface StudentSearchHit {
   snapshots_count: number;
 }
 
+interface GradeBandInfo {
+  band: string;
+  icon: string;
+  label: string;
+}
+
+interface SubjectRadarItem {
+  subject: string;
+  mean: number | null;
+  valid_count: number;
+  missing_count: number;
+  total_enrolled: number;
+  coverage_pct: number;
+  bands: {
+    destacado: number;
+    adecuado: number;
+    seguimiento: number;
+    insuficiente: number;
+    sin_dato: number;
+  };
+  source_label?: string;
+  cutoff?: string;
+}
+
+interface HeatmapRow {
+  student_key: string;
+  name: string;
+  n_lista: number | null;
+  grade: number | null;
+  grade_band: GradeBandInfo;
+  cells: Record<string, { value: number | null; raw?: number | null; band: string; icon: string; label: string }>;
+}
+
+interface NeedsMatrixRow {
+  student_key: string;
+  name: string;
+  n_lista: number | null;
+  cutoff: string;
+  snapshot_id: number;
+  dimensions: Record<string, { state: string; icon: string; label: string; evidence: string }>;
+}
+
+interface RecognitionItem {
+  id: number;
+  course_id: number;
+  snapshot_id: number;
+  baseline_snapshot_id?: number | null;
+  student_id: number;
+  student_key: string;
+  student_name: string;
+  category: string;
+  basis_summary: string;
+  metric_value?: number | null;
+  is_manual: number;
+  tie_group: number;
+  status: string;
+  note: string;
+  cutoff?: string;
+  period?: string;
+}
+
+interface CourseGoalItem {
+  id: number;
+  course_id: number;
+  title: string;
+  category: string;
+  target_description: string;
+  activity_plan: string;
+  next_review_date: string;
+  status: string;
+  review_note: string;
+  meeting_snapshot_id?: number | null;
+}
+
+interface PedagogicalAnalytics {
+  has_snapshot: boolean;
+  snapshot_id?: number;
+  course_id?: number;
+  course?: string;
+  period?: string;
+  cutoff?: string;
+  source_label?: string;
+  official_class_grade?: number | null;
+  computed_overall_mean?: number | null;
+  valid_overall_count?: number;
+  total_enrolled?: number;
+  subjects_radar: SubjectRadarItem[];
+  heatmap_rows: HeatmapRow[];
+  needs_matrix: NeedsMatrixRow[];
+  attendance_patterns: {
+    has_verified_dates: boolean;
+    verified_events_count: number;
+    weekdays: { day: string; count: number }[];
+    months: { month: string; count: number }[];
+    streaks: { student_key: string; student_name: string; days: number; start_date: string; end_date: string; motives: string[] }[];
+  };
+  tardies_patterns: { has_individual_dates: boolean; message: string };
+  recognitions: RecognitionItem[];
+  goals: CourseGoalItem[];
+}
+
+interface AttendanceSimulationRow {
+  student_key: string;
+  name: string;
+  official_attendance: number | null;
+  att_with_justified: number | null;
+  working_days: number | null;
+  attended_days: number | null;
+  days_origin: string;
+  projected_total_days: number | null;
+  max_reachable_pct: number | null;
+  needed_days: number | null;
+  sim_status: string;
+  sim_label: string;
+}
+
+interface AttendanceSimulation {
+  has_snapshot: boolean;
+  snapshot_id?: number;
+  course?: string;
+  cutoff?: string;
+  cutoff_iso?: string;
+  s2_end?: string;
+  target_pct: number;
+  remaining_days: number | null;
+  remaining_origin: string;
+  disclaimer: string;
+  rows: AttendanceSimulationRow[];
+}
+
 interface DashboardPayload {
   has_data: boolean;
   is_demo: boolean;
@@ -578,6 +709,8 @@ interface DashboardPayload {
   report_versions?: ReportVersionItem[];
   db_backups?: DbBackupItem[];
   active_jefatura?: ActiveJefaturaData;
+  pedagogical?: PedagogicalAnalytics;
+  attendance_simulation?: AttendanceSimulation;
   storage_summary?: StorageSummaryData;
   current_snapshot_id?: number | null;
   target_dir?: string;
@@ -594,6 +727,7 @@ interface DashboardPayload {
 type TabKey =
   | "resumen"
   | "hoy"
+  | "analisis"
   | "asistencia"
   | "estudiantes"
   | "anotaciones"
@@ -701,7 +835,28 @@ const state: {
   cfgS1Start: string;
   cfgS1End: string;
   cfgS2Start: string;
+  cfgS2End: string;
   cfgInactivityMin: string;
+  simTargetPct: string;
+  simRemainingDays: string;
+  customSimulation: AttendanceSimulation | null;
+  analisisSubTab: "radar" | "matriz" | "patrones" | "reconocimientos";
+  heatSubjFilter: string;
+  heatBandFilter: string;
+  heatSearch: string;
+  matrixSearch: string;
+  matrixFilter: "all" | "apoyo" | "pendiente" | "ok";
+  recogBaselineId: string;
+  recogSuggestedResult: { progress_blocked?: boolean; progress_blocked_reason?: string } | null;
+  recogStudentKey: string;
+  recogCat: string;
+  recogBasis: string;
+  recogNote: string;
+  goalTitle: string;
+  goalCat: string;
+  goalTarget: string;
+  goalPlan: string;
+  goalDue: string;
   search: string;
   detailSearch: string;
   detailFilter: "all" | "risk" | "neg" | "tardy";
@@ -777,7 +932,28 @@ const state: {
   cfgS1Start: `04-03-${new Date().getFullYear()}`,
   cfgS1End: `03-07-${new Date().getFullYear()}`,
   cfgS2Start: `27-07-${new Date().getFullYear()}`,
+  cfgS2End: `18-12-${new Date().getFullYear()}`,
   cfgInactivityMin: "0",
+  simTargetPct: "85",
+  simRemainingDays: "",
+  customSimulation: null,
+  analisisSubTab: "radar",
+  heatSubjFilter: "",
+  heatBandFilter: "all",
+  heatSearch: "",
+  matrixSearch: "",
+  matrixFilter: "all",
+  recogBaselineId: "",
+  recogSuggestedResult: null,
+  recogStudentKey: "",
+  recogCat: "seleccion_docente",
+  recogBasis: "",
+  recogNote: "",
+  goalTitle: "",
+  goalCat: "meta_colectiva",
+  goalTarget: "",
+  goalPlan: "",
+  goalDue: "",
   search: "",
   detailSearch: "",
   detailFilter: "all",
@@ -899,6 +1075,7 @@ function syncDash(payload: DashboardPayload | null): void {
     state.cfgS1Start = cfg.s1_start || state.cfgS1Start;
     state.cfgS1End = cfg.s1_end || state.cfgS1End;
     state.cfgS2Start = cfg.s2_start || state.cfgS2Start;
+    state.cfgS2End = cfg.s2_end || state.cfgS2End;
     state.cfgInactivityMin = String(cfg.inactivity_minutes ?? 0);
     if (!state.syncCourse && cfg.default_course) {
       state.syncCourse = cfg.default_course;
@@ -1198,6 +1375,9 @@ function resetCourseViewState(): void {
   state.annStudentFilter = "";
   state.detailSearch = "";
   state.attSearch = "";
+  state.customSimulation = null;
+  state.recogSuggestedResult = null;
+  state.recogBaselineId = "";
 }
 
 function setPrivacyMode(mode: "privado" | "reunion" | "anonimo"): void {
@@ -1511,10 +1691,12 @@ async function handleSaveSchoolConfig(): Promise<void> {
     s1_start: state.cfgS1Start.trim(),
     s1_end: state.cfgS1End.trim(),
     s2_start: state.cfgS2Start.trim(),
+    s2_end: state.cfgS2End.trim(),
     inactivity_minutes: Number(state.cfgInactivityMin) || 0,
   });
   if (res) {
     state.activeModal = null;
+    state.customSimulation = null;
     syncDash(res);
     if (state.cfgDefaultCourse.trim()) {
       state.syncCourse = state.cfgDefaultCourse.trim();
@@ -1522,6 +1704,117 @@ async function handleSaveSchoolConfig(): Promise<void> {
     const d = defaultDatesForPeriod(state.syncPeriod, state.syncCutoff);
     state.syncStartDate = d.start;
     setToast("Configuración institucional y calendario guardados.", "ok");
+  }
+  render();
+}
+
+async function handleRunAttSim(): Promise<void> {
+  const tgt = Math.max(1, Math.min(100, Number(state.simTargetPct) || 85));
+  const remRaw = state.simRemainingDays.trim();
+  const res = await callServer<{ simulation?: AttendanceSimulation }>("simulate_attendance_projection", {
+    target_pct: tgt,
+    remaining_days: remRaw === "" ? null : Math.max(0, Math.round(Number(remRaw) || 0)),
+    s2_end: state.cfgS2End.trim(),
+  });
+  if (res?.simulation) {
+    state.customSimulation = res.simulation;
+    setToast(`Simulación proyectada al ${tgt}% recalculada.`, "ok");
+  }
+  render();
+}
+
+async function handleSuggestRecognitions(): Promise<void> {
+  const res = await callServer<
+    DashboardPayload & { recognitions_result?: { progress_blocked?: boolean; progress_blocked_reason?: string } }
+  >("suggest_recognitions", {
+    baseline_snapshot_id: state.recogBaselineId ? Number(state.recogBaselineId) : null,
+  });
+  if (res) {
+    state.recogSuggestedResult = res.recognitions_result || null;
+    syncDash(res);
+    if (res.recognitions_result?.progress_blocked) {
+      setToast(res.recognitions_result.progress_blocked_reason || "Progreso bloqueado entre cortes incompatibles.", "info");
+    } else {
+      setToast("Sugerencias de reconocimiento actualizadas con empates completos.", "ok");
+    }
+  }
+  render();
+}
+
+async function handleSaveRecognition(): Promise<void> {
+  const ped = state.dash?.pedagogical;
+  const rows = ped?.heatmap_rows || [];
+  const chosen = rows.find((r) => r.student_key === state.recogStudentKey) || rows[0];
+  if (!chosen || !state.recogBasis.trim()) {
+    setToast("Selecciona un estudiante y describe el fundamento del reconocimiento.", "error");
+    render();
+    return;
+  }
+  const res = await callServer<DashboardPayload>("save_student_recognition", {
+    student_key: chosen.student_key,
+    student_name: chosen.name,
+    course_name: state.dash?.report?.course || "",
+    category: state.recogCat || "seleccion_docente",
+    basis_summary: state.recogBasis.trim(),
+    note: state.recogNote.trim(),
+  });
+  if (res) {
+    state.recogBasis = "";
+    state.recogNote = "";
+    syncDash(res);
+    setToast("Reconocimiento docente registrado en historial.", "ok");
+  }
+  render();
+}
+
+async function handleUpdateRecognitionStatus(
+  recognitionId: number,
+  status: "confirmed" | "dismissed" | "suggested"
+): Promise<void> {
+  const res = await callServer<DashboardPayload>("update_recognition_status", {
+    recognition_id: recognitionId,
+    status,
+  });
+  if (res) {
+    syncDash(res);
+    setToast(`Reconocimiento #${recognitionId} actualizado.`, "ok");
+  }
+  render();
+}
+
+async function handleSaveCourseGoal(): Promise<void> {
+  if (!state.goalTitle.trim()) {
+    setToast("Ingresa un título para la meta o actividad de orientación.", "error");
+    render();
+    return;
+  }
+  const res = await callServer<DashboardPayload>("save_course_goal", {
+    title: state.goalTitle.trim(),
+    course_name: state.dash?.report?.course || "",
+    category: state.goalCat || "meta_colectiva",
+    target_description: state.goalTarget.trim(),
+    activity_plan: state.goalPlan.trim(),
+    next_review_date: state.goalDue.trim(),
+  });
+  if (res) {
+    state.goalTitle = "";
+    state.goalTarget = "";
+    state.goalPlan = "";
+    state.goalDue = "";
+    syncDash(res);
+    setToast("Meta colectiva / plan de orientación guardado.", "ok");
+  }
+  render();
+}
+
+async function handleUpdateCourseGoal(goalId: number, status: string): Promise<void> {
+  const res = await callServer<DashboardPayload>("update_course_goal", {
+    goal_id: goalId,
+    status,
+  });
+  if (res) {
+    syncDash(res);
+    setToast(`Meta #${goalId} actualizada.`, "ok");
   }
   render();
 }
@@ -2049,15 +2342,83 @@ function renderResumen(rep: ReportData, st: StatsData, details: DetailsPayload |
   `;
 }
 
-function renderAsistenciaTab(rep: ReportData, details: DetailsPayload | null | undefined): string {
+function renderAttendanceSimulatorSection(dash: DashboardPayload | null): string {
+  const sim = state.customSimulation || dash?.attendance_simulation;
+  if (!sim || !sim.has_snapshot) return "";
+  const simStatusBadge = (st: string): string => {
+    if (st === "asegurada") return `<span class="fp-badge fp-badge-pos">✓ Asegurada</span>`;
+    if (st === "alcanzable") return `<span class="fp-badge fp-badge-obs">◐ Alcanzable</span>`;
+    if (st === "inalcanzable") return `<span class="fp-badge fp-badge-neg">! Inalcanzable</span>`;
+    return `<span class="fp-badge fp-badge-miss">— Sin base</span>`;
+  };
+  return `
+    <section class="fp-panel fp-stack" id="panelAttSimulator" style="border-color:var(--fp-ink)">
+      <div class="fp-chart-head">
+        <div>
+          <h2 class="fp-panel-title" style="margin:0">Simulador de Proyección de Asistencia (No oficial)</h2>
+          <div class="fp-sub">Corte efectivo: <strong>${esc(sim.cutoff || "—")}</strong> · Cierre escolar: <strong>${esc(sim.s2_end || state.cfgS2End)}</strong> · Días hábiles proyectados restantes: <strong>${sim.remaining_days ?? 0}</strong> <span class="fp-badge fp-badge-obs">${sim.remaining_origin === "manual" ? "Manual" : "Calendario L-V inferido"}</span></div>
+        </div>
+        <div class="fp-toolbar" style="flex-wrap:wrap">
+          <label class="fp-sub">Meta % <input id="inpSimTargetPct" type="number" min="1" max="100" step="1" class="fp-input-sm" value="${esc(state.simTargetPct)}" /></label>
+          <label class="fp-sub">Días rest. (opcional) <input id="inpSimRemainingDays" type="number" min="0" max="200" class="fp-input-sm" placeholder="Auto" value="${esc(state.simRemainingDays)}" /></label>
+          <button type="button" id="btnRunAttSim" class="fp-btn fp-btn-primary" ${state.busy ? "disabled" : ""}>Simular proyección</button>
+        </div>
+      </div>
+      <div class="fp-warn-banner">${esc(sim.disclaimer)}</div>
+      ${
+        state.projectorMode
+          ? `<div class="fp-muted">Modo ${state.privacyMode === "anonimo" ? "Anónimo" : "Reunión"} activo: la nómina individual del simulador está oculta.</div>`
+          : `<div class="fp-table-wrap">
+              <table class="fp-table">
+                <thead>
+                  <tr>
+                    <th>Estudiante</th>
+                    <th class="fp-right">% Oficial</th>
+                    <th class="fp-right">Asist. / D.T.</th>
+                    <th>Origen base</th>
+                    <th class="fp-right">% Máx. alc.</th>
+                    <th class="fp-right">Días req. (≥0)</th>
+                    <th>Estado referencial</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${sim.rows
+                    .map(
+                      (r) => `
+                        <tr>
+                          <td><strong>${esc(r.name)}</strong></td>
+                          <td class="fp-right fp-num">${r.official_attendance === null ? `<span class="fp-muted">Sin dato</span>` : `${esc(fmtNum(r.official_attendance, 1))}%`}</td>
+                          <td class="fp-right fp-num">${r.working_days && r.attended_days !== null ? `${r.attended_days} / ${r.working_days}` : `<span class="fp-muted">—</span>`}</td>
+                          <td>${
+                            r.days_origin === "reconstructed_from_pct_and_absences"
+                              ? `<span class="fp-badge fp-badge-obs">Reconstruida (% e inasist.)</span>`
+                              : `<span class="fp-badge fp-badge-miss">Sin base</span>`
+                          }</td>
+                          <td class="fp-right fp-num">${r.max_reachable_pct === null ? "—" : `${esc(fmtNum(r.max_reachable_pct, 1))}%`}</td>
+                          <td class="fp-right fp-num">${r.needed_days === null ? "—" : r.needed_days}</td>
+                          <td>${simStatusBadge(r.sim_status)} <span class="fp-sub">${esc(r.sim_label)}</span></td>
+                        </tr>`
+                    )
+                    .join("")}
+                </tbody>
+              </table>
+            </div>`
+      }
+    </section>`;
+}
+
+function renderAsistenciaTab(rep: ReportData, details: DetailsPayload | null | undefined, dash: DashboardPayload | null): string {
   const attSum = details?.attendance_summary;
   const students = details?.students_detail || [];
   if (!attSum) {
     return `
-      <section class="fp-panel fp-stack">
-        <h2 class="fp-panel-title" style="margin:0">Análisis de Asistencia, Licencias Médicas y Días Justificados</h2>
-        <p class="fp-sub" style="margin:0">Para calcular los porcentajes contando licencias médicas y días justificados, presiona <strong>Sincronizar rápido</strong> (descarga automáticamente el <em>Detalle de inasistencias</em> de Lirmi junto con la asistencia oficial del período seleccionado).</p>
-      </section>
+      <div class="fp-stack">
+        <section class="fp-panel fp-stack">
+          <h2 class="fp-panel-title" style="margin:0">Análisis de Asistencia, Licencias Médicas y Días Justificados</h2>
+          <p class="fp-sub" style="margin:0">Para calcular los porcentajes contando licencias médicas y días justificados, presiona <strong>Sincronizar rápido</strong> (descarga automáticamente el <em>Detalle de inasistencias</em> de Lirmi junto con la asistencia oficial del período seleccionado).</p>
+        </section>
+        ${renderAttendanceSimulatorSection(dash)}
+      </div>
     `;
   }
 
@@ -2233,6 +2594,7 @@ function renderAsistenciaTab(rep: ReportData, details: DetailsPayload | null | u
         </div>
       </section>`
       }
+      ${renderAttendanceSimulatorSection(dash)}
     </div>
   `;
 }
@@ -3399,6 +3761,511 @@ function renderMiJefaturaHoyTab(dash: DashboardPayload): string {
   `;
 }
 
+function renderBandPill(band: string, icon: string, text: string): string {
+  const cls =
+    band === "destacado"
+      ? "fp-badge-pos"
+      : band === "adecuado"
+      ? "fp-badge-obs"
+      : band === "seguimiento"
+      ? "fp-badge-ent"
+      : band === "insuficiente"
+      ? "fp-badge-neg"
+      : "fp-badge-miss";
+  return `<span class="fp-badge ${cls}">${esc(icon)} ${esc(text)}</span>`;
+}
+
+function renderAnalisisTab(dash: DashboardPayload): string {
+  const ped = dash.pedagogical;
+  if (!ped || !ped.has_snapshot) {
+    return `
+      <section class="fp-panel fp-stack">
+        <h2 class="fp-panel-title" style="margin:0">Análisis Pedagógico y Reconocimiento</h2>
+        <p class="fp-sub" style="margin:0">Sincroniza al menos un corte histórico (SQLite) para analizar asignaturas, matriz multidimensional, patrones temporales y reconocimientos.</p>
+      </section>`;
+  }
+
+  const isPrivate = !state.projectorMode;
+  const subTabs: ["radar" | "matriz" | "patrones" | "reconocimientos", string][] = isPrivate
+    ? [
+        ["radar", `Radar y Mapa de Calor (${ped.subjects_radar.length})`],
+        ["matriz", "Matriz Descriptiva (4D)"],
+        ["patrones", "Patrones Temporales"],
+        ["reconocimientos", `Reconocimientos y Metas (${ped.recognitions.length} / ${ped.goals.length})`],
+      ]
+    : [
+        ["radar", `Radar Agregado (${ped.subjects_radar.length})`],
+        ["patrones", "Patrones Temporales (Agregado)"],
+        ["reconocimientos", `Metas Colectivas (${ped.goals.length})`],
+      ];
+  if (!isPrivate && state.analisisSubTab === "matriz") {
+    state.analisisSubTab = "radar";
+  }
+
+  const bandLegend = `
+    <div class="fp-stack" style="gap:4px">
+      <div class="fp-pill-row">
+        ${renderBandPill("destacado", "★", "Destacado (6,0–7,0)")}
+        ${renderBandPill("adecuado", "✓", "Adecuado (5,0–5,9)")}
+        ${renderBandPill("seguimiento", "◐", "Seguimiento (4,0–4,9)")}
+        ${renderBandPill("insuficiente", "!", "Insuficiente (1,0–3,9)")}
+        ${renderBandPill("sin_dato", "—", "Sin dato")}
+      </div>
+      <div class="fp-sub">Tramos continuos sin huecos sobre [1,0–7,0]. El rango 5,0–5,9 corresponde a <strong>✓ Adecuado</strong> (identificable por ícono y etiqueta, sin depender del color).</div>
+    </div>`;
+
+  let bodyHtml = "";
+
+  if (state.analisisSubTab === "radar") {
+    const subjNames = ped.subjects_radar.map((s) => s.subject);
+    const q = state.heatSearch.trim().toLowerCase();
+    const selSubj = state.heatSubjFilter && subjNames.includes(state.heatSubjFilter) ? state.heatSubjFilter : "";
+    const filteredHeat = ped.heatmap_rows.filter((r) => {
+      if (q && !r.name.toLowerCase().includes(q)) return false;
+      if (state.heatBandFilter !== "all") {
+        if (selSubj) {
+          if (r.cells[selSubj]?.band !== state.heatBandFilter) return false;
+        } else if (r.grade_band.band !== state.heatBandFilter) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    bodyHtml = `
+      <section class="fp-panel fp-stack">
+        <div class="fp-chart-head">
+          <div>
+            <h2 class="fp-panel-title" style="margin:0">Radar de Rendimiento por Asignatura</h2>
+            <div class="fp-sub">
+              Promedio general oficial: <strong>${ped.official_class_grade === null || ped.official_class_grade === undefined ? "Sin dato" : esc(fmtNum(ped.official_class_grade, 1))}</strong>
+              · Media aritmética de estudiantes evaluados: <strong>${ped.computed_overall_mean === null || ped.computed_overall_mean === undefined ? "Sin notas válidas" : esc(fmtNum(ped.computed_overall_mean, 2))}</strong>
+              (denominador ${ped.valid_overall_count ?? 0} válidos / matrícula ${ped.total_enrolled ?? 0}) · Corte ${esc(ped.cutoff || "—")} · Fuente: <strong>${esc(ped.source_label || dash.source_label || "Lirmi")}</strong>
+            </div>
+          </div>
+        </div>
+        ${bandLegend}
+        <div class="fp-table-wrap">
+          <table class="fp-table">
+            <thead>
+              <tr>
+                <th>Asignatura</th>
+                <th class="fp-right">Media</th>
+                <th class="fp-right">Válidos / Faltantes</th>
+                <th>Distribución continua por tramo</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                ped.subjects_radar.length
+                  ? ped.subjects_radar
+                      .map((s) => {
+                        const tot = Math.max(1, s.valid_count + s.missing_count);
+                        const wD = Math.round((100 * s.bands.destacado) / tot);
+                        const wA = Math.round((100 * s.bands.adecuado) / tot);
+                        const wS = Math.round((100 * s.bands.seguimiento) / tot);
+                        const wI = Math.round((100 * s.bands.insuficiente) / tot);
+                        return `
+                          <tr>
+                            <td><strong>${esc(s.subject)}</strong></td>
+                            <td class="fp-right fp-num">${s.mean === null ? `<span class="fp-muted">Sin notas válidas</span>` : `<strong>${esc(fmtNum(s.mean, 2))}</strong>`}</td>
+                            <td class="fp-right fp-num">${s.valid_count} válidos / ${s.missing_count} sin dato (${esc(fmtNum(s.coverage_pct, 0))}%)</td>
+                            <td>
+                              <div style="display:flex;height:10px;border-radius:999px;overflow:hidden;background:var(--fp-surface-muted);margin-bottom:4px">
+                                <span style="width:${wD}%;background:#1e8449" title="Destacado: ${s.bands.destacado}"></span>
+                                <span style="width:${wA}%;background:#202060" title="Adecuado: ${s.bands.adecuado}"></span>
+                                <span style="width:${wS}%;background:#d68910" title="Seguimiento: ${s.bands.seguimiento}"></span>
+                                <span style="width:${wI}%;background:#c0392b" title="Insuficiente: ${s.bands.insuficiente}"></span>
+                              </div>
+                              <div class="fp-sub">★ ${s.bands.destacado} · ✓ ${s.bands.adecuado} · ◐ ${s.bands.seguimiento} · ! ${s.bands.insuficiente} · — ${s.bands.sin_dato}</div>
+                            </td>
+                          </tr>`;
+                      })
+                      .join("")
+                  : `<tr><td colspan="4" class="fp-center fp-muted">El archivo de calificaciones de este corte no incluyó columnas por asignatura.</td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+      </section>
+      ${
+        isPrivate
+          ? `<section class="fp-panel fp-stack">
+              <div class="fp-chart-head">
+                <h2 class="fp-panel-title" style="margin:0">Mapa de Calor Estudiantil × Asignatura (${filteredHeat.length})</h2>
+                <div class="fp-toolbar" style="flex-wrap:wrap">
+                  <input id="inpHeatSearch" class="fp-input" value="${esc(state.heatSearch)}" placeholder="Buscar estudiante..." />
+                  <select id="selHeatSubj" class="fp-select">
+                    <option value="">Prom. General</option>
+                    ${subjNames.map((n) => `<option value="${esc(n)}" ${selSubj === n ? "selected" : ""}>${esc(n)}</option>`).join("")}
+                  </select>
+                  <select id="selHeatBand" class="fp-select">
+                    <option value="all" ${state.heatBandFilter === "all" ? "selected" : ""}>Todos los tramos</option>
+                    <option value="destacado" ${state.heatBandFilter === "destacado" ? "selected" : ""}>★ Destacado (6,0–7,0)</option>
+                    <option value="adecuado" ${state.heatBandFilter === "adecuado" ? "selected" : ""}>✓ Adecuado (5,0–5,9)</option>
+                    <option value="seguimiento" ${state.heatBandFilter === "seguimiento" ? "selected" : ""}>◐ Seguimiento (4,0–4,9)</option>
+                    <option value="insuficiente" ${state.heatBandFilter === "insuficiente" ? "selected" : ""}>! Insuficiente (1,0–3,9)</option>
+                    <option value="sin_dato" ${state.heatBandFilter === "sin_dato" ? "selected" : ""}>— Sin dato</option>
+                  </select>
+                </div>
+              </div>
+              <div class="fp-table-wrap">
+                <table class="fp-table">
+                  <thead>
+                    <tr>
+                      <th style="width:42px">N°</th>
+                      <th>Estudiante</th>
+                      <th class="fp-center">Prom.</th>
+                      ${subjNames.slice(0, 10).map((sn) => `<th class="fp-center">${esc(sn.slice(0, 11))}</th>`).join("")}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${filteredHeat
+                      .map(
+                        (r) => `
+                          <tr class="fp-row-clickable" data-open-dossier-key="${esc(r.student_key)}" data-open-dossier-name="${esc(r.name)}">
+                            <td class="fp-center fp-muted">${r.n_lista ?? "—"}</td>
+                            <td><strong>${esc(r.name)}</strong></td>
+                            <td class="fp-center">${renderBandPill(r.grade_band.band, r.grade_band.icon, r.grade === null ? "Sin dato" : fmtNum(r.grade, 1))}</td>
+                            ${subjNames
+                              .slice(0, 10)
+                              .map((sn) => {
+                                const c = r.cells[sn];
+                                if (!c) return `<td class="fp-center">—</td>`;
+                                return `<td class="fp-center" title="${esc(sn)}: ${esc(c.label)}">${renderBandPill(c.band, c.icon, c.value === null ? "—" : fmtNum(c.value, 1))}</td>`;
+                              })
+                              .join("")}
+                          </tr>`
+                      )
+                      .join("")}
+                  </tbody>
+                </table>
+              </div>
+            </section>`
+          : `<div class="fp-muted">Mapa de calor nominal oculto en modo ${state.privacyMode === "anonimo" ? "Anónimo" : "Reunión"}.</div>`
+      }`;
+  } else if (state.analisisSubTab === "matriz" && isPrivate) {
+    const mq = state.matrixSearch.trim().toLowerCase();
+    const filteredMat = ped.needs_matrix.filter((row) => {
+      if (mq && !row.name.toLowerCase().includes(mq)) return false;
+      if (state.matrixFilter !== "all") {
+        const states = Object.values(row.dimensions).map((d) => d.state);
+        if (!states.includes(state.matrixFilter)) return false;
+      }
+      return true;
+    });
+    const dimBadge = (d: { state: string; icon: string; label: string; evidence: string }): string => {
+      const cls =
+        d.state === "ok"
+          ? "fp-badge-pos"
+          : d.state === "atencion"
+          ? "fp-badge-ent"
+          : d.state === "apoyo"
+          ? "fp-badge-neg"
+          : "fp-badge-miss";
+      return `
+        <div><span class="fp-badge ${cls}">${esc(d.icon)} ${esc(d.label)}</span></div>
+        <div class="fp-sub">${esc(d.evidence)}</div>`;
+    };
+    bodyHtml = `
+      <section class="fp-panel fp-stack">
+        <div class="fp-chart-head">
+          <div>
+            <h2 class="fp-panel-title" style="margin:0">Matriz Descriptiva de Necesidades por Dimensión (${filteredMat.length})</h2>
+            <div class="fp-sub">Sin puntaje global ni etiquetas deterministas. Las fuentes faltantes quedan explícitamente pendientes y nunca favorables.</div>
+          </div>
+          <div class="fp-toolbar">
+            <input id="inpMatrixSearch" class="fp-input" value="${esc(state.matrixSearch)}" placeholder="Buscar estudiante..." />
+            <select id="selMatrixFilter" class="fp-select">
+              <option value="all" ${state.matrixFilter === "all" ? "selected" : ""}>Todos</option>
+              <option value="apoyo" ${state.matrixFilter === "apoyo" ? "selected" : ""}>! Con apoyo prioritario</option>
+              <option value="pendiente" ${state.matrixFilter === "pendiente" ? "selected" : ""}>— Con fuente pendiente</option>
+              <option value="ok" ${state.matrixFilter === "ok" ? "selected" : ""}>✓ Con dimensiones favorables</option>
+            </select>
+          </div>
+        </div>
+        <div class="fp-table-wrap">
+          <table class="fp-table">
+            <thead>
+              <tr>
+                <th style="width:42px">N°</th>
+                <th>Estudiante</th>
+                <th>Académico</th>
+                <th>Asistencia</th>
+                <th>Puntualidad</th>
+                <th>Convivencia</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${filteredMat
+                .map(
+                  (r) => `
+                    <tr class="fp-row-clickable" data-open-dossier-key="${esc(r.student_key)}" data-open-dossier-name="${esc(r.name)}">
+                      <td class="fp-center fp-muted">${r.n_lista ?? "—"}</td>
+                      <td><strong>${esc(r.name)}</strong></td>
+                      <td>${dimBadge(r.dimensions.academico)}</td>
+                      <td>${dimBadge(r.dimensions.asistencia)}</td>
+                      <td>${dimBadge(r.dimensions.puntualidad)}</td>
+                      <td>${dimBadge(r.dimensions.convivencia)}</td>
+                    </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </section>`;
+  } else if (state.analisisSubTab === "patrones") {
+    const pats = ped.attendance_patterns;
+    const maxW = Math.max(1, ...pats.weekdays.map((w) => w.count));
+    const maxM = Math.max(1, ...pats.months.map((m) => m.count));
+    bodyHtml = `
+      <div class="fp-stack">
+        <div class="fp-grid-2">
+          <section class="fp-panel fp-stack">
+            <h2 class="fp-panel-title" style="margin:0">Patrones de Inasistencias por Día (${pats.verified_events_count} eventos con fecha)</h2>
+            ${
+              pats.has_verified_dates
+                ? `<div class="fp-dual-bars">
+                    ${pats.weekdays
+                      .map(
+                        (w) => `
+                          <div class="fp-h-bar-row">
+                            <span class="fp-h-bar-lbl" style="width:78px">${esc(w.day)}</span>
+                            <span class="fp-h-bar-track"><span class="fp-h-bar-fill is-navy" style="width:${Math.round((100 * w.count) / maxW)}%"></span></span>
+                            <span class="fp-h-bar-val">${w.count}</span>
+                          </div>`
+                      )
+                      .join("")}
+                  </div>`
+                : `<div class="fp-muted">Sin fechas individuales verificadas de inasistencia en este corte.</div>`
+            }
+          </section>
+          <section class="fp-panel fp-stack">
+            <h2 class="fp-panel-title" style="margin:0">Distribución Mensual de Inasistencias</h2>
+            ${
+              pats.months.length
+                ? `<div class="fp-dual-bars">
+                    ${pats.months
+                      .map(
+                        (m) => `
+                          <div class="fp-h-bar-row">
+                            <span class="fp-h-bar-lbl" style="width:78px">${esc(m.month)}</span>
+                            <span class="fp-h-bar-track"><span class="fp-h-bar-fill is-ok" style="width:${Math.round((100 * m.count) / maxM)}%"></span></span>
+                            <span class="fp-h-bar-val">${m.count}</span>
+                          </div>`
+                      )
+                      .join("")}
+                  </div>`
+                : `<div class="fp-muted">Sin registro mensual con fechas verificadas.</div>`
+            }
+          </section>
+        </div>
+        <section class="fp-panel fp-stack">
+          <h2 class="fp-panel-title" style="margin:0">Patrones de Atrasos por Día/Hora</h2>
+          <div class="fp-warn-banner">${esc(ped.tardies_patterns.message)}</div>
+        </section>
+        ${
+          isPrivate
+            ? `<section class="fp-panel fp-stack">
+                <h2 class="fp-panel-title" style="margin:0">Rachas de Días Hábiles Consecutivos con Inasistencia (${pats.streaks.length})</h2>
+                <div class="fp-sub">Calculado exclusivamente desde fechas individuales verificadas. Registro descriptivo sin atribución de intencionalidad.</div>
+                ${
+                  pats.streaks.length
+                    ? `<div class="fp-rec-list">
+                        ${pats.streaks
+                          .map(
+                            (st) => `
+                              <div class="fp-rec-card">
+                                <div class="fp-rec-head">
+                                  <div>
+                                    <span class="fp-badge ${st.days >= 3 ? "fp-badge-neg" : "fp-badge-ent"}">${st.days} días hábiles</span>
+                                    <button type="button" class="fp-link-btn" data-open-dossier-key="${esc(st.student_key)}" data-open-dossier-name="${esc(st.student_name)}"><strong>${esc(st.student_name)}</strong></button>
+                                  </div>
+                                  <span class="fp-rec-meta">${esc(st.start_date)} → ${esc(st.end_date)}</span>
+                                </div>
+                                <div class="fp-sub">Motivos: ${esc(st.motives.join(", ") || "Sin detalle")}</div>
+                              </div>`
+                          )
+                          .join("")}
+                      </div>`
+                    : `<div class="fp-muted">Sin rachas de 2 o más días hábiles consecutivos registradas.</div>`
+                }
+              </section>`
+            : `<div class="fp-muted">Detalle nominal de rachas oculto en modo ${state.privacyMode === "anonimo" ? "Anónimo" : "Reunión"}.</div>`
+        }
+      </div>`;
+  } else {
+    const snaps = dash.history_snapshots || [];
+    const students = ped.heatmap_rows || [];
+    const recCatLabel = (cat: string): string => {
+      const m: Record<string, string> = {
+        constancia: "Constancia (Asistencia)",
+        puntualidad: "Puntualidad",
+        progreso: "Progreso Académico",
+        superacion: "Superación en Asistencia",
+        seleccion_docente: "Selección Docente",
+      };
+      return m[cat] || cat;
+    };
+    bodyHtml = `
+      <div class="fp-stack">
+        <section class="fp-panel fp-stack">
+          <h2 class="fp-panel-title" style="margin:0">Metas Colectivas y Orientación (Curso completo · sin datos nominales)</h2>
+          <div class="fp-meta-grid">
+            <label class="fp-field"><span>Meta / Actividad</span><input id="inpGoalTitle" class="fp-input" value="${esc(state.goalTitle)}" placeholder="Ej: Superar 90% de asistencia en mayo" /></label>
+            <label class="fp-field"><span>Categoría</span>
+              <select id="selGoalCat" class="fp-select">
+                <option value="meta_colectiva" ${state.goalCat === "meta_colectiva" ? "selected" : ""}>Meta colectiva</option>
+                <option value="orientacion" ${state.goalCat === "orientacion" ? "selected" : ""}>Actividad de Orientación</option>
+                <option value="celebracion" ${state.goalCat === "celebracion" ? "selected" : ""}>Celebración de logro</option>
+              </select>
+            </label>
+            <label class="fp-field"><span>Objetivo / Criterio</span><input id="inpGoalTarget" class="fp-input" value="${esc(state.goalTarget)}" placeholder="Indicador de seguimiento del curso" /></label>
+            <label class="fp-field"><span>Fecha próxima revisión</span><input id="inpGoalDue" class="fp-input" value="${esc(state.goalDue)}" placeholder="DD-MM-AAAA" /></label>
+          </div>
+          <div class="fp-inline-form">
+            <input id="inpGoalPlan" class="fp-input" value="${esc(state.goalPlan)}" placeholder="Plan o secuencia de sesiones de orientación..." />
+            <button type="button" id="btnSaveCourseGoal" class="fp-btn fp-btn-primary" ${state.busy ? "disabled" : ""}>Guardar meta</button>
+          </div>
+          <div class="fp-rec-list">
+            ${
+              ped.goals.length
+                ? ped.goals
+                    .map(
+                      (g) => `
+                        <div class="fp-rec-card">
+                          <div class="fp-rec-head">
+                            <div>
+                              <span class="fp-badge ${g.status === "achieved" ? "fp-badge-pos" : g.status === "closed" ? "fp-badge-miss" : "fp-badge-obs"}">${esc(g.status)}</span>
+                              <span class="fp-badge fp-badge-ent">${esc(g.category)}</span>
+                              <strong>${esc(g.title)}</strong>
+                            </div>
+                            <span class="fp-rec-meta">${g.next_review_date ? `Revisión: ${esc(g.next_review_date)}` : ""}</span>
+                          </div>
+                          ${g.target_description ? `<div class="fp-rec-text">${esc(g.target_description)}</div>` : ""}
+                          ${g.activity_plan ? `<div class="fp-sub">Plan: ${esc(g.activity_plan)}</div>` : ""}
+                          <div class="fp-toolbar" style="margin-top:6px">
+                            ${
+                              g.status !== "achieved"
+                                ? `<button type="button" class="fp-btn fp-btn-ghost" data-goal-id="${g.id}" data-goal-status="achieved">Marcar lograda</button>`
+                                : ""
+                            }
+                            ${
+                              g.status !== "closed"
+                                ? `<button type="button" class="fp-btn fp-btn-ghost" data-goal-id="${g.id}" data-goal-status="closed">Cerrar</button>`
+                                : ""
+                            }
+                          </div>
+                        </div>`
+                    )
+                    .join("")
+                : `<div class="fp-muted">Sin metas colectivas ni actividades de orientación registradas aún.</div>`
+            }
+          </div>
+        </section>
+        ${
+          isPrivate
+            ? `<section class="fp-panel fp-stack">
+                <div class="fp-chart-head">
+                  <div>
+                    <h2 class="fp-panel-title" style="margin:0">Reconocimiento Estudiantil (con empates completos)</h2>
+                    <div class="fp-sub">Progreso y Superación solo se calculan entre cortes del mismo curso, año y familia de período compatible.</div>
+                  </div>
+                  <div class="fp-toolbar">
+                    <select id="selRecogBaseline" class="fp-select">
+                      <option value="">Corte base automático</option>
+                      ${snaps
+                        .filter((s) => s.id !== ped.snapshot_id)
+                        .map((s) => `<option value="${s.id}" ${state.recogBaselineId === String(s.id) ? "selected" : ""}>${esc(s.period)} · ${esc(s.cutoff)}</option>`)
+                        .join("")}
+                    </select>
+                    <button type="button" id="btnSuggestRecognitions" class="fp-btn fp-btn-primary" ${state.busy ? "disabled" : ""}>Sugerir reconocimientos</button>
+                  </div>
+                </div>
+                ${
+                  state.recogSuggestedResult?.progress_blocked
+                    ? `<div class="fp-warn-banner">${esc(state.recogSuggestedResult.progress_blocked_reason || "Cortes incompatibles para progreso.")}</div>`
+                    : ""
+                }
+                <div class="fp-meta-grid">
+                  <label class="fp-field"><span>Selección docente — Estudiante</span>
+                    <select id="selRecogStudent" class="fp-select">
+                      ${students
+                        .map((st) => `<option value="${esc(st.student_key)}" ${state.recogStudentKey === st.student_key ? "selected" : ""}>${esc(st.name)}</option>`)
+                        .join("")}
+                    </select>
+                  </label>
+                  <label class="fp-field"><span>Categoría</span>
+                    <select id="selRecogCat" class="fp-select">
+                      <option value="seleccion_docente" ${state.recogCat === "seleccion_docente" ? "selected" : ""}>Selección Docente</option>
+                      <option value="constancia" ${state.recogCat === "constancia" ? "selected" : ""}>Constancia</option>
+                      <option value="puntualidad" ${state.recogCat === "puntualidad" ? "selected" : ""}>Puntualidad</option>
+                      <option value="progreso" ${state.recogCat === "progreso" ? "selected" : ""}>Progreso</option>
+                      <option value="superacion" ${state.recogCat === "superacion" ? "selected" : ""}>Superación</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="fp-inline-form">
+                  <input id="inpRecogBasis" class="fp-input" value="${esc(state.recogBasis)}" placeholder="Fundamento observable del reconocimiento..." />
+                  <input id="inpRecogNote" class="fp-input" value="${esc(state.recogNote)}" placeholder="Nota adicional (opcional)" />
+                  <button type="button" id="btnSaveRecognition" class="fp-btn" ${state.busy ? "disabled" : ""}>Registrar selección</button>
+                </div>
+                <div class="fp-rec-list">
+                  ${
+                    ped.recognitions.length
+                      ? ped.recognitions
+                          .map(
+                            (rc) => `
+                              <div class="fp-rec-card">
+                                <div class="fp-rec-head">
+                                  <div>
+                                    <span class="fp-badge ${rc.status === "confirmed" ? "fp-badge-pos" : rc.status === "dismissed" ? "fp-badge-miss" : "fp-badge-obs"}">${esc(rc.status)}</span>
+                                    <span class="fp-badge fp-badge-ent">${esc(recCatLabel(rc.category))}</span>
+                                    ${rc.tie_group ? `<span class="fp-badge fp-badge-obs">Empate incluido</span>` : ""}
+                                    <button type="button" class="fp-link-btn" data-open-dossier-key="${esc(rc.student_key)}" data-open-dossier-name="${esc(rc.student_name)}"><strong>${esc(rc.student_name)}</strong></button>
+                                  </div>
+                                  <span class="fp-rec-meta">${esc(rc.cutoff || "")}${rc.is_manual ? " · Manual" : " · Sugerido"}</span>
+                                </div>
+                                <div class="fp-rec-text">${esc(rc.basis_summary)}</div>
+                                ${rc.note ? `<div class="fp-sub">${esc(rc.note)}</div>` : ""}
+                                <div class="fp-toolbar" style="margin-top:6px">
+                                  ${
+                                    rc.status !== "confirmed"
+                                      ? `<button type="button" class="fp-btn fp-btn-ghost" data-recog-id="${rc.id}" data-recog-status="confirmed">Confirmar</button>`
+                                      : ""
+                                  }
+                                  ${
+                                    rc.status !== "dismissed"
+                                      ? `<button type="button" class="fp-btn fp-btn-ghost" data-recog-id="${rc.id}" data-recog-status="dismissed">Descartar</button>`
+                                      : ""
+                                  }
+                                </div>
+                              </div>`
+                          )
+                          .join("")
+                      : `<div class="fp-muted">Presiona «Sugerir reconocimientos» o registra una selección docente.</div>`
+                  }
+                </div>
+              </section>`
+            : `<div class="fp-muted">Listado nominal de reconocimientos oculto en modo ${state.privacyMode === "anonimo" ? "Anónimo" : "Reunión"}.</div>`
+        }
+      </div>`;
+  }
+
+  return `
+    <div class="fp-stack">
+      <div class="fp-pills" role="tablist">
+        ${subTabs
+          .map(
+            ([k, lbl]) =>
+              `<button type="button" class="fp-pill ${state.analisisSubTab === k ? "is-active" : ""}" data-analisis-sub="${k}">${esc(lbl)}</button>`
+          )
+          .join("")}
+      </div>
+      ${bodyHtml}
+    </div>`;
+}
+
 function renderSalidas(dash: DashboardPayload): string {
   const files = dash.existing_files || [];
   const versions = dash.report_versions || [];
@@ -3583,6 +4450,7 @@ function renderModals(dash: DashboardPayload | null, rep: ReportData | null): st
             <label class="fp-field"><span>Inicio 1° Semestre</span><input id="inpCfgS1Start" class="fp-input" value="${esc(state.cfgS1Start)}" /></label>
             <label class="fp-field"><span>Cierre 1° Semestre</span><input id="inpCfgS1End" class="fp-input" value="${esc(state.cfgS1End)}" /></label>
             <label class="fp-field"><span>Inicio 2° Semestre</span><input id="inpCfgS2Start" class="fp-input" value="${esc(state.cfgS2Start)}" /></label>
+            <label class="fp-field"><span>Cierre 2° Semestre / Año</span><input id="inpCfgS2End" class="fp-input" value="${esc(state.cfgS2End)}" /></label>
           </div>
           <label class="fp-field">
             <span>Bloqueo automático por inactividad (minutos, 0 = desactivado)</span>
@@ -4084,7 +4952,8 @@ function render(): void {
     }
     if (state.tab === "resumen") mainHtml += renderResumen(rep, st, details);
     else if (state.tab === "hoy") mainHtml += renderMiJefaturaHoyTab(dash);
-    else if (state.tab === "asistencia") mainHtml += renderAsistenciaTab(rep, details);
+    else if (state.tab === "analisis") mainHtml += renderAnalisisTab(dash);
+    else if (state.tab === "asistencia") mainHtml += renderAsistenciaTab(rep, details, dash);
     else if (state.tab === "estudiantes") mainHtml += renderEstudiantes(rep, details);
     else if (state.tab === "anotaciones") mainHtml += renderAnotaciones(details);
     else if (state.tab === "atrasos") mainHtml += renderAtrasosYRiesgo(details);
@@ -4103,6 +4972,7 @@ function render(): void {
   const allTabs: [TabKey, string][] = [
     ["resumen", "Resumen"],
     ["hoy", `Mi Jefatura Hoy${hoyCount ? ` (${hoyCount})` : ""}`],
+    ["analisis", "Análisis"],
     ["asistencia", "Asistencia"],
     ["estudiantes", `Estudiantes (${st?.total_students ?? 0})`],
     ["anotaciones", `Anotaciones${annCount ? ` (${annCount})` : ""}`],
@@ -4346,6 +5216,9 @@ function bindEvents(): void {
   document.getElementById("inpCfgS2Start")?.addEventListener("input", (e) => {
     state.cfgS2Start = (e.target as HTMLInputElement).value;
   });
+  document.getElementById("inpCfgS2End")?.addEventListener("input", (e) => {
+    state.cfgS2End = (e.target as HTMLInputElement).value;
+  });
   document.getElementById("inpCfgInactivity")?.addEventListener("input", (e) => {
     state.cfgInactivityMin = (e.target as HTMLInputElement).value;
   });
@@ -4456,6 +5329,88 @@ function bindEvents(): void {
     btn.addEventListener("click", () => {
       state.attFilter = (btn.dataset.attFilter as typeof state.attFilter) || "all";
       render();
+    });
+  });
+
+  // Simulador de proyección de asistencia (Fase 4)
+  document.getElementById("inpSimTargetPct")?.addEventListener("input", (e) => {
+    state.simTargetPct = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpSimRemainingDays")?.addEventListener("input", (e) => {
+    state.simRemainingDays = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("btnRunAttSim")?.addEventListener("click", () => void handleRunAttSim());
+
+  // Análisis pedagógico y reconocimiento (Fase 4)
+  document.querySelectorAll<HTMLElement>("[data-analisis-sub]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.analisisSubTab = (btn.dataset.analisisSub as typeof state.analisisSubTab) || "radar";
+      render();
+    });
+  });
+  keepFocusInput("inpHeatSearch", (val) => {
+    state.heatSearch = val;
+  });
+  document.getElementById("selHeatSubj")?.addEventListener("change", (e) => {
+    state.heatSubjFilter = (e.target as HTMLSelectElement).value;
+    render();
+  });
+  document.getElementById("selHeatBand")?.addEventListener("change", (e) => {
+    state.heatBandFilter = (e.target as HTMLSelectElement).value;
+    render();
+  });
+  keepFocusInput("inpMatrixSearch", (val) => {
+    state.matrixSearch = val;
+  });
+  document.getElementById("selMatrixFilter")?.addEventListener("change", (e) => {
+    state.matrixFilter = (e.target as HTMLSelectElement).value as typeof state.matrixFilter;
+    render();
+  });
+  document.getElementById("selRecogBaseline")?.addEventListener("change", (e) => {
+    state.recogBaselineId = (e.target as HTMLSelectElement).value;
+  });
+  document.getElementById("btnSuggestRecognitions")?.addEventListener("click", () => void handleSuggestRecognitions());
+  document.getElementById("selRecogStudent")?.addEventListener("change", (e) => {
+    state.recogStudentKey = (e.target as HTMLSelectElement).value;
+  });
+  document.getElementById("selRecogCat")?.addEventListener("change", (e) => {
+    state.recogCat = (e.target as HTMLSelectElement).value;
+  });
+  document.getElementById("inpRecogBasis")?.addEventListener("input", (e) => {
+    state.recogBasis = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpRecogNote")?.addEventListener("input", (e) => {
+    state.recogNote = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("btnSaveRecognition")?.addEventListener("click", () => void handleSaveRecognition());
+  document.querySelectorAll<HTMLElement>("[data-recog-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const rid = Number(btn.dataset.recogId);
+      const st = (btn.dataset.recogStatus || "confirmed") as "confirmed" | "dismissed" | "suggested";
+      if (rid) void handleUpdateRecognitionStatus(rid, st);
+    });
+  });
+  document.getElementById("inpGoalTitle")?.addEventListener("input", (e) => {
+    state.goalTitle = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("selGoalCat")?.addEventListener("change", (e) => {
+    state.goalCat = (e.target as HTMLSelectElement).value;
+  });
+  document.getElementById("inpGoalTarget")?.addEventListener("input", (e) => {
+    state.goalTarget = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpGoalDue")?.addEventListener("input", (e) => {
+    state.goalDue = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("inpGoalPlan")?.addEventListener("input", (e) => {
+    state.goalPlan = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("btnSaveCourseGoal")?.addEventListener("click", () => void handleSaveCourseGoal());
+  document.querySelectorAll<HTMLElement>("[data-goal-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const gid = Number(btn.dataset.goalId);
+      const st = btn.dataset.goalStatus || "achieved";
+      if (gid) void handleUpdateCourseGoal(gid, st);
     });
   });
 

@@ -14,13 +14,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import math
 import sqlite3
 from typing import Any, Iterator
 import zipfile
 
 import lirmi_exports
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 DEFAULT_ALERT_RULES: list[dict[str, Any]] = [
     {
@@ -395,6 +396,52 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             "CREATE INDEX IF NOT EXISTS idx_events_link_status ON snapshot_events(link_status, snapshot_id)",
         ],
     ),
+    (
+        4,
+        "Fase 4: origen de días trabajados/asistidos, reconocimientos con historial y metas colectivas/orientación",
+        [
+            "ALTER TABLE snapshot_indicators ADD COLUMN working_days_origin TEXT NOT NULL DEFAULT ''",
+            """
+            CREATE TABLE IF NOT EXISTS student_recognitions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+                snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+                baseline_snapshot_id INTEGER REFERENCES snapshots(id) ON DELETE SET NULL,
+                student_id INTEGER REFERENCES students(id) ON DELETE CASCADE,
+                student_key TEXT NOT NULL,
+                student_name TEXT NOT NULL,
+                category TEXT NOT NULL,
+                basis_summary TEXT NOT NULL,
+                metric_value REAL,
+                is_manual INTEGER NOT NULL DEFAULT 0,
+                tie_group INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'suggested',
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(snapshot_id, student_key, category)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS course_goals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'meta_colectiva',
+                target_description TEXT NOT NULL DEFAULT '',
+                activity_plan TEXT NOT NULL DEFAULT '',
+                next_review_date TEXT NOT NULL DEFAULT '',
+                meeting_snapshot_id INTEGER REFERENCES snapshots(id) ON DELETE SET NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                review_note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_recog_course_status ON student_recognitions(course_id, status, snapshot_id)",
+            "CREATE INDEX IF NOT EXISTS idx_goals_course_status ON course_goals(course_id, status, next_review_date)",
+        ],
+    ),
 ]
 
 
@@ -477,7 +524,11 @@ def compute_snapshot_hash(report: dict[str, Any], details: dict[str, Any] | None
     def _stable_student_row(st: dict[str, Any]) -> dict[str, Any]:
         subjs = st.get("subjects") or {}
         subj_pairs = sorted((str(k), v) for k, v in subjs.items())
-        return {
+        if st.get("working_days_origin"):
+            row_out_origin = str(st.get("working_days_origin"))
+        else:
+            row_out_origin = ""
+        base_dict = {
             "name_norm": lirmi_exports.norm_name(st.get("name", "")),
             "run_hash": str(st.get("run_hash") or ""),
             "n_lista": st.get("n_lista"),
@@ -508,6 +559,9 @@ def compute_snapshot_hash(report: dict[str, Any], details: dict[str, Any] | None
             "risk_st": st.get("risk_status", ""),
             "subjects": subj_pairs,
         }
+        if row_out_origin:
+            base_dict["wd_origin"] = row_out_origin
+        return base_dict
 
     detail_rows = det.get("students_detail") or []
     if detail_rows:
@@ -652,6 +706,8 @@ def ensure_initialized(
         _seed_alert_rules(conn)
         if cur_ver < 3:
             _post_v3_backfill(conn)
+        if cur_ver < 4:
+            _post_v4_backfill(conn)
 
     # Import existing non-demo current_report.json once without inventing historical cuts
     if existing_state and not existing_state.get("is_demo") and existing_state.get("report"):
@@ -737,6 +793,20 @@ def _post_v3_backfill(conn: sqlite3.Connection) -> None:
             "UPDATE snapshots SET hash_version = ? WHERE id = ?",
             (2 if has_complete_inds else 1, s["id"]),
         )
+
+
+def _post_v4_backfill(conn: sqlite3.Connection) -> None:
+    """Persist working_days_origin metadata on existing v1-v3 indicators without altering official counts."""
+    conn.execute(
+        """
+        UPDATE snapshot_indicators
+        SET working_days_origin = CASE
+            WHEN working_days IS NOT NULL AND attended_days IS NOT NULL THEN 'reconstructed_from_pct_and_absences'
+            ELSE 'missing'
+        END
+        WHERE working_days_origin = ''
+        """
+    )
 
 
 def _upsert_course(
@@ -1105,23 +1175,28 @@ def ingest_snapshot(
                 if sid not in token_to_sids[t_key]:
                     token_to_sids[t_key].append(sid)
 
+            wd_origin = str(
+                row.get("working_days_origin")
+                or ("reconstructed_from_pct_and_absences" if (row.get("working_days") is not None and row.get("attended_days") is not None) else "missing")
+            )
             provenance = {
                 "att": row.get("att_status_kind", ""),
                 "abs": row.get("absences_status", ""),
                 "ann": row.get("annotations_status", ""),
                 "tar": row.get("tardies_status", ""),
                 "risk": row.get("risk_status", ""),
+                "days_origin": wd_origin,
             }
             conn.execute(
                 """
                 INSERT INTO snapshot_indicators(
                     snapshot_id, student_id, student_name, n_lista, grade, grade_s1, grade_s2,
-                    attendance, attendance_with_medical, attendance_with_justified, working_days, attended_days,
+                    attendance, attendance_with_medical, attendance_with_justified, working_days, attended_days, working_days_origin,
                     absences, medical_leaves, justified_days, unjustified_days,
                     positive, negative, observations, interviews,
                     tardies, tardies_justified, tardies_time, risk_alert, risk_insufficient,
                     subjects_json, provenance_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     snapshot_id,
@@ -1136,6 +1211,7 @@ def ingest_snapshot(
                     row.get("attendance_with_justified"),
                     row.get("working_days"),
                     row.get("attended_days"),
+                    wd_origin,
                     row.get("absences"),
                     row.get("medical_leaves"),
                     row.get("justified_days"),
@@ -1399,6 +1475,7 @@ def get_snapshot_bundle(data_dir: str, snapshot_id: int) -> dict[str, Any] | Non
                     "att_status_kind": prov.get("att", ""),
                     "working_days": i["working_days"],
                     "attended_days": i["attended_days"],
+                    "working_days_origin": i["working_days_origin"] or prov.get("days_origin", ""),
                     "absences": i["absences"],
                     "absences_status": prov.get("abs", ""),
                     "medical_leaves": i["medical_leaves"],
@@ -2962,6 +3039,10 @@ def get_mi_jefatura_hoy(data_dir: str, course_name: str = "") -> dict[str, Any]:
             dict(r)
             for r in conn.execute(f"SELECT * FROM student_referrals{course_filter_sql} ORDER BY id DESC", params).fetchall()
         ]
+        course_goals = [
+            dict(r)
+            for r in conn.execute(f"SELECT * FROM course_goals{course_filter_sql} ORDER BY id DESC", params).fetchall()
+        ]
 
     overdue: list[dict[str, Any]] = []
     agenda_upcoming: list[dict[str, Any]] = []
@@ -3037,6 +3118,27 @@ def get_mi_jefatura_hoy(data_dir: str, course_name: str = "") -> dict[str, Any]:
                 "title": f"Revisión derivación ({rf['target_area']}): {rf['reason_summary'][:60]}",
                 "responsible": rf["target_area"],
                 "status": rf["status"],
+            }
+            if rev_iso < today_iso:
+                overdue.append(item)
+            elif rev_iso <= horizon_iso:
+                agenda_upcoming.append(item)
+
+    for gl in course_goals:
+        if gl["status"] in ("achieved", "closed"):
+            continue
+        rev_iso = _to_iso_cmp(gl["next_review_date"])
+        if rev_iso:
+            item = {
+                "item_type": "goal",
+                "id": gl["id"],
+                "student_key": "",
+                "student_name": "Meta grupal / Orientación",
+                "date": gl["next_review_date"],
+                "date_iso": rev_iso,
+                "title": gl["title"],
+                "responsible": "Curso",
+                "status": gl["status"],
             }
             if rev_iso < today_iso:
                 overdue.append(item)
@@ -3466,3 +3568,962 @@ def admin_manage_storage(
         return {**details_out, "message": preview}
 
     raise ValueError(f"Acción de administración desconocida: {action}")
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 · Pedagogical Analytics, Attendance Simulator, Patterns, Recognitions & Goals
+# ---------------------------------------------------------------------------
+
+
+def _classify_grade_band(val: Any) -> dict[str, str]:
+    """Continuous 4-band classifier over [1.0, 7.0] with zero gaps + text/icon accessibility."""
+    if not isinstance(val, (int, float)):
+        return {"band": "sin_dato", "icon": "—", "label": "Sin dato"}
+    g = float(val)
+    if g >= 6.0:
+        return {"band": "destacado", "icon": "★", "label": "Destacado (6,0–7,0)"}
+    if g >= 5.0:
+        return {"band": "adecuado", "icon": "✓", "label": "Adecuado (5,0–5,9)"}
+    if g >= 4.0:
+        return {"band": "seguimiento", "icon": "◐", "label": "Seguimiento (4,0–4,9)"}
+    return {"band": "insuficiente", "icon": "!", "label": "Insuficiente (1,0–3,9)"}
+
+
+def _pick_target_snapshot(
+    conn: sqlite3.Connection,
+    *,
+    snapshot_id: int | None = None,
+    course_name: str = "",
+) -> sqlite3.Row | None:
+    if snapshot_id is not None:
+        return conn.execute(
+            """
+            SELECT s.*, c.course_name, c.school_year
+            FROM snapshots s JOIN courses c ON c.id = s.course_id
+            WHERE s.id = ?
+            """,
+            (int(snapshot_id),),
+        ).fetchone()
+    if course_name.strip():
+        return conn.execute(
+            """
+            SELECT s.*, c.course_name, c.school_year
+            FROM snapshots s JOIN courses c ON c.id = s.course_id
+            WHERE c.course_norm = ? AND s.is_latest_revision = 1
+            ORDER BY s.cutoff_iso DESC, s.revision_no DESC, s.id DESC LIMIT 1
+            """,
+            (lirmi_exports.norm_text(course_name),),
+        ).fetchone()
+    return conn.execute(
+        """
+        SELECT s.*, c.course_name, c.school_year
+        FROM snapshots s JOIN courses c ON c.id = s.course_id
+        WHERE s.is_latest_revision = 1
+        ORDER BY s.cutoff_iso DESC, s.revision_no DESC, s.id DESC LIMIT 1
+        """
+    ).fetchone()
+
+
+def get_pedagogical_analytics(
+    data_dir: str,
+    *,
+    snapshot_id: int | None = None,
+    course_name: str = "",
+) -> dict[str, Any]:
+    """Build subject radar/heatmap, descriptive needs matrix (no global score), & verified temporal patterns."""
+    db_path = get_db_path(data_dir)
+    empty: dict[str, Any] = {
+        "has_snapshot": False,
+        "snapshot_id": None,
+        "course": course_name,
+        "period": "",
+        "cutoff": "",
+        "source_label": "",
+        "official_class_grade": None,
+        "computed_overall_mean": None,
+        "valid_overall_count": 0,
+        "total_enrolled": 0,
+        "subjects_radar": [],
+        "heatmap_rows": [],
+        "needs_matrix": [],
+        "attendance_patterns": {"has_verified_dates": False, "weekdays": [], "months": [], "streaks": []},
+        "tardies_patterns": {
+            "has_individual_dates": False,
+            "message": "Sin fechas individuales verificadas de atrasos; no se infieren patrones temporales ni intenciones.",
+        },
+        "recognitions": [],
+        "goals": [],
+    }
+    if not db_path.is_file():
+        return empty
+
+    with _connect(db_path) as conn:
+        _seed_alert_rules(conn)
+        snap = _pick_target_snapshot(conn, snapshot_id=snapshot_id, course_name=course_name)
+        if not snap:
+            return empty
+
+        sid = int(snap["id"])
+        cid = int(snap["course_id"])
+        rows = conn.execute(
+            """
+            SELECT si.*, st.student_key
+            FROM snapshot_indicators si JOIN students st ON st.id = si.student_id
+            WHERE si.snapshot_id = ?
+            ORDER BY COALESCE(si.n_lista, 9999), si.student_name ASC
+            """,
+            (sid,),
+        ).fetchall()
+
+        rules = {r["rule_key"]: dict(r) for r in conn.execute("SELECT * FROM alert_rules_config").fetchall()}
+        grade_thr = float((rules.get("grade_low") or {}).get("threshold") or 4.0)
+        subj_ins_min = float((rules.get("subjects_insufficient") or {}).get("secondary_threshold") or 4.0)
+        subj_ins_cnt = int((rules.get("subjects_insufficient") or {}).get("threshold") or 2)
+        att_crit = float((rules.get("attendance_critical") or {}).get("threshold") or 85.0)
+        att_prev = float((rules.get("attendance_preventive") or {}).get("threshold") or 90.0)
+        tar_thr = int((rules.get("tardies_high") or {}).get("threshold") or 5)
+        neg_thr = int((rules.get("convivencia_neg") or {}).get("threshold") or 3)
+
+        details_meta = json.loads(snap["details_meta_json"] or "{}")
+        subj_order: list[str] = [s.replace("(**) ", "") for s in (details_meta.get("subjects") or [])]
+        seen_subjs = set(subj_order)
+
+        parsed_rows: list[tuple[sqlite3.Row, dict[str, Any], dict[str, Any]]] = []
+        for r in rows:
+            subjs_raw = json.loads(r["subjects_json"] or "{}")
+            clean_subjs = {k.replace("(**) ", ""): v for k, v in subjs_raw.items()}
+            for sname in clean_subjs.keys():
+                if sname not in seen_subjs:
+                    seen_subjs.add(sname)
+                    subj_order.append(sname)
+            prov = json.loads(r["provenance_json"] or "{}")
+            parsed_rows.append((r, clean_subjs, prov))
+
+        total_enrolled = len(parsed_rows)
+        valid_overall = [float(r["grade"]) for r, _, _ in parsed_rows if isinstance(r["grade"], (int, float))]
+        computed_overall = round(sum(valid_overall) / len(valid_overall), 2) if valid_overall else None
+
+        subjects_radar: list[dict[str, Any]] = []
+        for subj in subj_order:
+            vals: list[float] = []
+            bands = {"destacado": 0, "adecuado": 0, "seguimiento": 0, "insuficiente": 0, "sin_dato": 0}
+            for _r, clean_subjs, _prov in parsed_rows:
+                raw_v = clean_subjs.get(subj)
+                cls_b = _classify_grade_band(raw_v)
+                bands[cls_b["band"]] += 1
+                if isinstance(raw_v, (int, float)):
+                    vals.append(float(raw_v))
+            vcnt = len(vals)
+            mcnt = total_enrolled - vcnt
+            subjects_radar.append(
+                {
+                    "subject": subj,
+                    "mean": round(sum(vals) / vcnt, 2) if vcnt > 0 else None,
+                    "valid_count": vcnt,
+                    "missing_count": mcnt,
+                    "total_enrolled": total_enrolled,
+                    "coverage_pct": round(100.0 * vcnt / total_enrolled, 1) if total_enrolled > 0 else 0.0,
+                    "bands": bands,
+                    "source_label": snap["source_label"],
+                    "cutoff": snap["cutoff"],
+                }
+            )
+
+        heatmap_rows: list[dict[str, Any]] = []
+        needs_matrix: list[dict[str, Any]] = []
+        for r, clean_subjs, prov in parsed_rows:
+            g_cls = _classify_grade_band(r["grade"])
+            cells: dict[str, dict[str, Any]] = {}
+            low_subjs: list[str] = []
+            for subj in subj_order:
+                v = clean_subjs.get(subj)
+                b = _classify_grade_band(v)
+                cells[subj] = {
+                    "value": v if isinstance(v, (int, float)) else None,
+                    "raw": "" if v is None else str(v),
+                    **b,
+                }
+                if isinstance(v, (int, float)) and float(v) < subj_ins_min:
+                    low_subjs.append(f"{subj} ({float(v):.1f})")
+
+            heatmap_rows.append(
+                {
+                    "student_key": r["student_key"],
+                    "name": r["student_name"],
+                    "n_lista": r["n_lista"],
+                    "grade": r["grade"],
+                    "grade_band": g_cls,
+                    "cells": cells,
+                }
+            )
+
+            # 4 independent descriptive dimensions — NO global composite score or student label
+            if r["grade"] is None and not clean_subjs:
+                dim_acad = {"state": "pendiente", "icon": "?", "label": "Sin fuente / pendiente", "evidence": "Sin notas registradas en el corte."}
+            elif (r["grade"] is not None and float(r["grade"]) < grade_thr) or len(low_subjs) >= subj_ins_cnt:
+                ev_parts = []
+                if r["grade"] is not None and float(r["grade"]) < grade_thr:
+                    ev_parts.append(f"Prom. {float(r['grade']):.1f} (< {grade_thr:.1f})")
+                if low_subjs:
+                    ev_parts.append(f"Bajo {subj_ins_min:.1f}: {', '.join(low_subjs[:3])}")
+                dim_acad = {"state": "apoyo", "icon": "!", "label": "Apoyo focalizado", "evidence": " · ".join(ev_parts)}
+            elif (r["grade"] is not None and float(r["grade"]) < 5.0) or len(low_subjs) == 1:
+                dim_acad = {
+                    "state": "observacion",
+                    "icon": "•",
+                    "label": "En observación",
+                    "evidence": f"Prom. {float(r['grade']):.1f}" if r["grade"] is not None else f"1 ramo bajo {subj_ins_min:.1f}",
+                }
+            else:
+                dim_acad = {
+                    "state": "ok",
+                    "icon": "✓",
+                    "label": "Dentro de parámetro",
+                    "evidence": f"Prom. {float(r['grade']):.1f}" if r["grade"] is not None else "Notas dentro de rango esperado",
+                }
+
+            att_kind = prov.get("att", "")
+            if r["attendance"] is None or att_kind in ("ambiguous", "empty_cell", "unmatched", "source_missing"):
+                dim_att = {"state": "pendiente", "icon": "?", "label": "Fuente pendiente / ambigua", "evidence": f"Estado: {att_kind or 'sin registro'}"}
+            else:
+                att_v = float(r["attendance"])
+                if att_v < att_crit:
+                    dim_att = {"state": "apoyo", "icon": "!", "label": "Apoyo focalizado", "evidence": f"Asistencia oficial {att_v:.1f}% (< {att_crit:.0f}%)"}
+                elif att_v < att_prev:
+                    dim_att = {"state": "observacion", "icon": "•", "label": "En observación", "evidence": f"Asistencia oficial {att_v:.1f}% (< {att_prev:.0f}%)"}
+                else:
+                    dim_att = {"state": "ok", "icon": "✓", "label": "Dentro de parámetro", "evidence": f"Asistencia oficial {att_v:.1f}%"}
+
+            tar_st = prov.get("tar", "")
+            if r["tardies"] is None or tar_st in ("source_missing", "ambiguous", "unmatched"):
+                dim_tar = {"state": "pendiente", "icon": "?", "label": "Fuente pendiente / ambigua", "evidence": f"Estado: {tar_st or 'sin fuente'}"}
+            else:
+                tv = int(r["tardies"])
+                if tv >= tar_thr:
+                    dim_tar = {"state": "apoyo", "icon": "!", "label": "Apoyo focalizado", "evidence": f"{tv} atraso(s) (>= {tar_thr})"}
+                elif tv >= max(2, tar_thr // 2):
+                    dim_tar = {"state": "observacion", "icon": "•", "label": "En observación", "evidence": f"{tv} atraso(s)"}
+                else:
+                    dim_tar = {"state": "ok", "icon": "✓", "label": "Dentro de parámetro", "evidence": f"{tv} atraso(s)"}
+
+            ann_st = prov.get("ann", "")
+            if r["negative"] is None or ann_st in ("source_missing", "ambiguous", "unmatched"):
+                dim_conv = {"state": "pendiente", "icon": "?", "label": "Fuente pendiente / ambigua", "evidence": f"Estado: {ann_st or 'sin fuente'}"}
+            else:
+                nv = int(r["negative"])
+                pv = int(r["positive"] or 0)
+                if nv >= neg_thr:
+                    dim_conv = {"state": "apoyo", "icon": "!", "label": "Apoyo focalizado", "evidence": f"{nv} negativa(s) / +{pv}"}
+                elif nv >= 1:
+                    dim_conv = {"state": "observacion", "icon": "•", "label": "En observación", "evidence": f"{nv} negativa(s) / +{pv}"}
+                else:
+                    dim_conv = {"state": "ok", "icon": "✓", "label": "Dentro de parámetro", "evidence": f"0 negativas / +{pv}"}
+
+            needs_matrix.append(
+                {
+                    "student_key": r["student_key"],
+                    "name": r["student_name"],
+                    "n_lista": r["n_lista"],
+                    "cutoff": snap["cutoff"],
+                    "snapshot_id": sid,
+                    "dimensions": {
+                        "academico": dim_acad,
+                        "asistencia": dim_att,
+                        "puntualidad": dim_tar,
+                        "convivencia": dim_conv,
+                    },
+                }
+            )
+
+        # Temporal patterns strictly from verified individual dates (without attributing intent)
+        abs_events = conn.execute(
+            """
+            SELECT ev.student_id, ev.student_name, ev.event_date, ev.category, ev.title, ev.link_status, st.student_key
+            FROM snapshot_events ev
+            LEFT JOIN students st ON st.id = ev.student_id
+            WHERE ev.snapshot_id = ? AND ev.event_kind = 'absence'
+            """,
+            (sid,),
+        ).fetchall()
+
+        weekday_names = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
+        wd_counts = [0] * 7
+        month_counts: dict[str, int] = {}
+        per_student_dates: dict[str, list[tuple[Any, str, str, str]]] = {}
+        verified_dates_count = 0
+
+        for ev in abs_events:
+            d_iso = _to_iso_cmp(ev["event_date"])
+            if not d_iso:
+                continue
+            try:
+                dt_obj = datetime.strptime(d_iso, "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            verified_dates_count += 1
+            wd_counts[dt_obj.weekday()] += 1
+            ym = d_iso[:7]
+            month_counts[ym] = month_counts.get(ym, 0) + 1
+            if ev["student_key"] and ev["link_status"] in ("matched", "rectified"):
+                per_student_dates.setdefault(ev["student_key"], []).append(
+                    (dt_obj, ev["student_name"], ev["event_date"], ev["title"] or "Inasistencia")
+                )
+
+        streaks: list[dict[str, Any]] = []
+        for skey, entries in per_student_dates.items():
+            # Deduplicate same date while preserving chronological order
+            by_dt: dict[Any, tuple[str, str, str]] = {}
+            for dt_obj, sname, raw_d, motive in entries:
+                by_dt.setdefault(dt_obj, (sname, raw_d, motive))
+            sorted_dts = sorted(by_dt.keys())
+            if len(sorted_dts) < 2:
+                continue
+            run: list[Any] = [sorted_dts[0]]
+            for cur_dt in sorted_dts[1:]:
+                prev_dt = run[-1]
+                gap = (cur_dt - prev_dt).days
+                is_consecutive_school_day = gap == 1 or (prev_dt.weekday() == 4 and cur_dt.weekday() == 0 and gap == 3)
+                if is_consecutive_school_day:
+                    run.append(cur_dt)
+                else:
+                    if len(run) >= 2:
+                        streaks.append(
+                            {
+                                "student_key": skey,
+                                "student_name": by_dt[run[0]][0],
+                                "days": len(run),
+                                "start_date": by_dt[run[0]][1],
+                                "end_date": by_dt[run[-1]][1],
+                                "motives": sorted({by_dt[x][2] for x in run}),
+                            }
+                        )
+                    run = [cur_dt]
+            if len(run) >= 2:
+                streaks.append(
+                    {
+                        "student_key": skey,
+                        "student_name": by_dt[run[0]][0],
+                        "days": len(run),
+                        "start_date": by_dt[run[0]][1],
+                        "end_date": by_dt[run[-1]][1],
+                        "motives": sorted({by_dt[x][2] for x in run}),
+                    }
+                )
+        streaks.sort(key=lambda x: x["days"], reverse=True)
+
+        tar_ev_cnt = conn.execute(
+            "SELECT COUNT(*) FROM snapshot_events WHERE snapshot_id = ? AND event_kind = 'tardies' AND event_date != ''",
+            (sid,),
+        ).fetchone()[0]
+
+    return {
+        "has_snapshot": True,
+        "snapshot_id": sid,
+        "course_id": cid,
+        "course": snap["course_name"],
+        "period": snap["period"],
+        "cutoff": snap["cutoff"],
+        "source_label": snap["source_label"],
+        "official_class_grade": snap["class_grade"],
+        "computed_overall_mean": computed_overall,
+        "valid_overall_count": len(valid_overall),
+        "total_enrolled": total_enrolled,
+        "subjects_radar": subjects_radar,
+        "heatmap_rows": heatmap_rows,
+        "needs_matrix": needs_matrix,
+        "attendance_patterns": {
+            "has_verified_dates": verified_dates_count > 0,
+            "verified_events_count": verified_dates_count,
+            "weekdays": [{"day": weekday_names[i], "count": wd_counts[i]} for i in range(5)],
+            "months": [{"month": k, "count": v} for k, v in sorted(month_counts.items())],
+            "streaks": streaks,
+        },
+        "tardies_patterns": {
+            "has_individual_dates": bool(tar_ev_cnt > 0),
+            "message": (
+                "Fechas individuales verificadas de atrasos disponibles."
+                if tar_ev_cnt > 0
+                else "La exportación actual de atrasos solo contiene totales acumulados por estudiante sin fechas individuales; el análisis temporal se omite."
+            ),
+        },
+        "recognitions": list_recognitions(data_dir, course_name=snap["course_name"]),
+        "goals": list_course_goals(data_dir, course_name=snap["course_name"]),
+    }
+
+
+def _count_weekdays_between(start_iso: str, end_iso: str) -> int:
+    """Count inferred school weekdays (Mon-Fri) strictly after start_iso up to end_iso, bounded >= 0."""
+    if not start_iso or not end_iso or end_iso <= start_iso:
+        return 0
+    try:
+        d1 = datetime.strptime(start_iso, "%Y-%m-%d").date()
+        d2 = datetime.strptime(end_iso, "%Y-%m-%d").date()
+    except ValueError:
+        return 0
+    cur = d1 + timedelta(days=1)
+    cnt = 0
+    while cur <= d2:
+        if cur.weekday() < 5:
+            cnt += 1
+        cur += timedelta(days=1)
+    return cnt
+
+
+def simulate_attendance_projection(
+    data_dir: str,
+    *,
+    snapshot_id: int | None = None,
+    course_name: str = "",
+    target_pct: float = 85.0,
+    remaining_days: int | None = None,
+    s2_end: str = "",
+) -> dict[str, Any]:
+    """Read-only attendance projection simulator starting from the snapshot cutoff date. Never modifies SQLite."""
+    db_path = get_db_path(data_dir)
+    if not db_path.is_file():
+        return {"has_snapshot": False, "rows": [], "disclaimer": "Sin historial cargado."}
+
+    clean_target = max(1.0, min(100.0, float(target_pct or 85.0)))
+    with _connect(db_path) as conn:
+        snap = _pick_target_snapshot(conn, snapshot_id=snapshot_id, course_name=course_name)
+        if not snap:
+            return {"has_snapshot": False, "rows": [], "disclaimer": "Sin corte disponible."}
+
+        cutoff_iso = str(snap["cutoff_iso"] or _to_iso_cmp(snap["cutoff"]))
+        if remaining_days is not None:
+            rem = max(0, int(remaining_days))
+            rem_origin = "manual_docente"
+        elif s2_end.strip():
+            end_iso = _to_iso_cmp(s2_end.strip())
+            rem = _count_weekdays_between(cutoff_iso, end_iso) if (cutoff_iso and end_iso) else 0
+            rem_origin = "inferido_lun_vie"
+        else:
+            rem = 0
+            rem_origin = "sin_calendario"
+
+        inds = conn.execute(
+            """
+            SELECT si.*, st.student_key
+            FROM snapshot_indicators si JOIN students st ON st.id = si.student_id
+            WHERE si.snapshot_id = ?
+            ORDER BY COALESCE(si.n_lista, 9999), si.student_name ASC
+            """,
+            (snap["id"],),
+        ).fetchall()
+
+        out_rows: list[dict[str, Any]] = []
+        for r in inds:
+            prov = json.loads(r["provenance_json"] or "{}")
+            att_kind = prov.get("att", "")
+            wd = r["working_days"]
+            ad = r["attended_days"]
+            origin = str(r["working_days_origin"] or prov.get("days_origin") or "missing")
+
+            if (
+                r["attendance"] is None
+                or att_kind in ("ambiguous", "empty_cell", "unmatched", "source_missing")
+                or wd is None
+                or ad is None
+                or int(wd) <= 0
+            ):
+                out_rows.append(
+                    {
+                        "student_key": r["student_key"],
+                        "name": r["student_name"],
+                        "official_attendance": r["attendance"],
+                        "att_with_justified": r["attendance_with_justified"],
+                        "working_days": wd,
+                        "attended_days": ad,
+                        "days_origin": origin,
+                        "projected_total_days": None,
+                        "max_reachable_pct": None,
+                        "needed_days": None,
+                        "sim_status": "sin_base",
+                        "sim_label": "Sin base suficiente",
+                    }
+                )
+                continue
+
+            wd_i = max(0, int(wd))
+            ad_i = max(0, int(ad))
+            tot_proj = wd_i + rem
+            if tot_proj <= 0:
+                out_rows.append(
+                    {
+                        "student_key": r["student_key"],
+                        "name": r["student_name"],
+                        "official_attendance": r["attendance"],
+                        "att_with_justified": r["attendance_with_justified"],
+                        "working_days": wd_i,
+                        "attended_days": ad_i,
+                        "days_origin": origin,
+                        "projected_total_days": None,
+                        "max_reachable_pct": None,
+                        "needed_days": None,
+                        "sim_status": "sin_base",
+                        "sim_label": "Sin base proyectable",
+                    }
+                )
+                continue
+
+            max_pct = round(min(100.0, 100.0 * (ad_i + rem) / tot_proj), 1)
+            req_total = math.ceil((clean_target / 100.0) * tot_proj - 1e-9)
+            needed = max(0, req_total - ad_i)
+            if needed == 0:
+                s_st, s_lbl = "asegurada", "Meta asegurada (0 días adicionales)"
+            elif needed <= rem:
+                s_st, s_lbl = "alcanzable", f"Requiere {needed} de {rem} días restantes"
+            else:
+                s_st, s_lbl = "inalcanzable", f"Meta inalcanzable en este corte ({needed} > {rem} rest.)"
+
+            out_rows.append(
+                {
+                    "student_key": r["student_key"],
+                    "name": r["student_name"],
+                    "official_attendance": r["attendance"],
+                    "att_with_justified": r["attendance_with_justified"],
+                    "working_days": wd_i,
+                    "attended_days": ad_i,
+                    "days_origin": origin,
+                    "projected_total_days": tot_proj,
+                    "max_reachable_pct": max_pct,
+                    "needed_days": needed,
+                    "sim_status": s_st,
+                    "sim_label": s_lbl,
+                }
+            )
+
+    return {
+        "has_snapshot": True,
+        "snapshot_id": int(snap["id"]),
+        "course": snap["course_name"],
+        "cutoff": snap["cutoff"],
+        "cutoff_iso": cutoff_iso,
+        "s2_end": s2_end,
+        "target_pct": clean_target,
+        "remaining_days": rem,
+        "remaining_origin": rem_origin,
+        "disclaimer": (
+            "Simulación proyectada referencial desde la fecha efectiva del corte. "
+            "No modifica la asistencia oficial de Lirmi, no confunde justificaciones con asistencia oficial y no emite decisiones de promoción."
+        ),
+        "rows": out_rows,
+    }
+
+
+def list_recognitions(
+    data_dir: str,
+    *,
+    course_name: str = "",
+    snapshot_id: int | None = None,
+) -> list[dict[str, Any]]:
+    db_path = get_db_path(data_dir)
+    if not db_path.is_file():
+        return []
+    with _connect(db_path) as conn:
+        sql = """
+            SELECT r.*, s.cutoff, s.period, c.course_name
+            FROM student_recognitions r
+            JOIN snapshots s ON s.id = r.snapshot_id
+            JOIN courses c ON c.id = r.course_id
+        """
+        clauses: list[str] = []
+        params: list[Any] = []
+        if course_name.strip():
+            clauses.append("c.course_norm = ?")
+            params.append(lirmi_exports.norm_text(course_name))
+        if snapshot_id is not None:
+            clauses.append("r.snapshot_id = ?")
+            params.append(int(snapshot_id))
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY CASE r.status WHEN 'confirmed' THEN 0 WHEN 'suggested' THEN 1 ELSE 2 END, s.cutoff_iso DESC, r.id DESC"
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def suggest_recognitions(
+    data_dir: str,
+    *,
+    snapshot_id: int | None = None,
+    baseline_snapshot_id: int | None = None,
+    course_name: str = "",
+) -> dict[str, Any]:
+    """Suggest recognitions (including all ties); block progress/superacion if baseline snapshot is incompatible."""
+    db_path = ensure_initialized(data_dir)
+    now = _now_iso()
+    with _connect(db_path) as conn:
+        snap = _pick_target_snapshot(conn, snapshot_id=snapshot_id, course_name=course_name)
+        if not snap:
+            raise ValueError("No hay corte disponible para calcular reconocimientos.")
+        sid = int(snap["id"])
+        cid = int(snap["course_id"])
+        inds = conn.execute(
+            """
+            SELECT si.*, st.student_key
+            FROM snapshot_indicators si JOIN students st ON st.id = si.student_id
+            WHERE si.snapshot_id = ?
+            ORDER BY COALESCE(si.n_lista, 9999), si.student_name ASC
+            """,
+            (sid,),
+        ).fetchall()
+
+        inserted = 0
+
+        def _insert_recog(
+            *,
+            student_id: int | None,
+            student_key: str,
+            student_name: str,
+            category: str,
+            basis: str,
+            metric_val: float | None,
+            base_sid: int | None = None,
+            tie_group: int = 0,
+        ) -> None:
+            nonlocal inserted
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO student_recognitions(
+                    course_id, snapshot_id, baseline_snapshot_id, student_id, student_key, student_name,
+                    category, basis_summary, metric_value, is_manual, tie_group, status, note, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'suggested', '', ?, ?)
+                """,
+                (cid, sid, base_sid, student_id, student_key, student_name, category, basis, metric_val, tie_group, now, now),
+            )
+            if cur.rowcount > 0:
+                inserted += 1
+
+        # 1. Constancia (asistencia verificada >= 98%, preserving all ties in top/band)
+        const_cands: list[tuple[sqlite3.Row, float]] = []
+        for r in inds:
+            prov = json.loads(r["provenance_json"] or "{}")
+            if r["attendance"] is not None and prov.get("att") == "verified" and float(r["attendance"]) >= 98.0:
+                const_cands.append((r, float(r["attendance"])))
+        if const_cands:
+            top_att = max(v for _, v in const_cands)
+            tied = [(r, v) for r, v in const_cands if v == top_att]
+            for r, v in tied:
+                _insert_recog(
+                    student_id=r["student_id"],
+                    student_key=r["student_key"],
+                    student_name=r["student_name"],
+                    category="constancia",
+                    basis=f"Asistencia oficial verificada de {v:.1f}% en {snap['cutoff']}",
+                    metric_val=v,
+                    tie_group=1 if len(tied) > 1 else 0,
+                )
+
+        # 2. Puntualidad (0 atrasos verificados, preserving all ties)
+        punt_cands: list[sqlite3.Row] = []
+        for r in inds:
+            prov = json.loads(r["provenance_json"] or "{}")
+            if r["tardies"] is not None and prov.get("tar") not in ("source_missing", "ambiguous", "unmatched", "") and int(r["tardies"]) == 0:
+                punt_cands.append(r)
+        for r in punt_cands:
+            _insert_recog(
+                student_id=r["student_id"],
+                student_key=r["student_key"],
+                student_name=r["student_name"],
+                category="puntualidad",
+                basis=f"0 atrasos registrados (fuente verificada al {snap['cutoff']})",
+                metric_val=0.0,
+                tie_group=1 if len(punt_cands) > 1 else 0,
+            )
+
+        # 3 & 4. Progreso & Superación: strictly require compatible baseline cut!
+        resolved_base_id = baseline_snapshot_id
+        if resolved_base_id is None:
+            fam = _period_family(snap["period"])
+            c_iso = str(snap["cutoff_iso"] or _to_iso_cmp(snap["cutoff"]))
+            cand_prev = conn.execute(
+                """
+                SELECT id, period, period_norm, cutoff, cutoff_iso
+                FROM snapshots
+                WHERE course_id = ? AND is_latest_revision = 1 AND id != ?
+                ORDER BY cutoff_iso DESC, revision_no DESC, id DESC
+                """,
+                (cid, sid),
+            ).fetchall()
+            for cp in cand_prev:
+                if _period_family(cp["period"]) != fam:
+                    continue
+                if cp["period_norm"] == snap["period_norm"] and str(cp["cutoff"] or "").strip() == str(snap["cutoff"] or "").strip():
+                    continue
+                p_iso = str(cp["cutoff_iso"] or _to_iso_cmp(cp["cutoff"]))
+                if (c_iso and p_iso and p_iso < c_iso) or (not c_iso and cp["id"] < sid):
+                    resolved_base_id = int(cp["id"])
+                    break
+
+    progress_blocked = False
+    progress_reason = ""
+    if resolved_base_id is not None:
+        comp = compare_snapshots(data_dir, int(resolved_base_id), sid)
+        if not comp.get("compatible"):
+            progress_blocked = True
+            progress_reason = str(comp.get("reason") or "Cortes incompatibles para medir progreso.")
+        else:
+            deltas = comp.get("student_deltas") or []
+            prov_map: dict[str, dict[str, Any]] = {}
+            with _connect(db_path) as conn:
+                for ir in conn.execute(
+                    "SELECT st.student_key, si.student_id, si.provenance_json FROM snapshot_indicators si JOIN students st ON st.id = si.student_id WHERE si.snapshot_id = ?",
+                    (sid,),
+                ).fetchall():
+                    prov_map[ir["student_key"]] = {"sid": ir["student_id"], "prov": json.loads(ir["provenance_json"] or "{}")}
+
+                g_cands = [d for d in deltas if d.get("grade_delta") is not None and float(d["grade_delta"]) >= 0.3]
+                if g_cands:
+                    max_gd = max(float(d["grade_delta"]) for d in g_cands)
+                    tied_g = [d for d in g_cands if round(float(d["grade_delta"]), 2) == round(max_gd, 2)]
+                    for d in tied_g:
+                        pm = prov_map.get(d["student_key"]) or {}
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO student_recognitions(
+                                course_id, snapshot_id, baseline_snapshot_id, student_id, student_key, student_name,
+                                category, basis_summary, metric_value, is_manual, tie_group, status, note, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'progreso', ?, ?, 0, ?, 'suggested', '', ?, ?)
+                            """,
+                            (
+                                cid,
+                                sid,
+                                int(resolved_base_id),
+                                pm.get("sid"),
+                                d["student_key"],
+                                d["name"],
+                                f"Alza de +{float(d['grade_delta']):.2f} en promedio ({d['grade_a']} → {d['grade_b']}) entre cortes compatibles",
+                                float(d["grade_delta"]),
+                                1 if len(tied_g) > 1 else 0,
+                                now,
+                                now,
+                            ),
+                        )
+
+                a_cands = [
+                    d
+                    for d in deltas
+                    if d.get("att_delta") is not None
+                    and float(d["att_delta"]) >= 3.0
+                    and (prov_map.get(d["student_key"], {}).get("prov", {}).get("att") == "verified")
+                ]
+                if a_cands:
+                    max_ad = max(float(d["att_delta"]) for d in a_cands)
+                    tied_a = [d for d in a_cands if round(float(d["att_delta"]), 1) == round(max_ad, 1)]
+                    for d in tied_a:
+                        pm = prov_map.get(d["student_key"]) or {}
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO student_recognitions(
+                                course_id, snapshot_id, baseline_snapshot_id, student_id, student_key, student_name,
+                                category, basis_summary, metric_value, is_manual, tie_group, status, note, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'superacion', ?, ?, 0, ?, 'suggested', '', ?, ?)
+                            """,
+                            (
+                                cid,
+                                sid,
+                                int(resolved_base_id),
+                                pm.get("sid"),
+                                d["student_key"],
+                                d["name"],
+                                f"Mejora de +{float(d['att_delta']):.1f}% en asistencia verificada ({d['att_a']}% → {d['att_b']}%) entre cortes compatibles",
+                                float(d["att_delta"]),
+                                1 if len(tied_a) > 1 else 0,
+                                now,
+                                now,
+                            ),
+                        )
+
+    return {
+        "snapshot_id": sid,
+        "baseline_snapshot_id": resolved_base_id,
+        "progress_blocked": progress_blocked,
+        "progress_blocked_reason": progress_reason,
+        "items": list_recognitions(data_dir, snapshot_id=sid),
+    }
+
+
+def save_student_recognition(
+    data_dir: str,
+    *,
+    student_key: str = "",
+    student_name: str,
+    course_name: str = "",
+    snapshot_id: int | None = None,
+    category: str = "seleccion_docente",
+    basis_summary: str,
+    note: str = "",
+) -> dict[str, Any]:
+    if not basis_summary.strip():
+        raise ValueError("El fundamento del reconocimiento es obligatorio.")
+    cat = category.strip().lower() or "seleccion_docente"
+    if cat not in ("superacion", "constancia", "puntualidad", "progreso", "seleccion_docente"):
+        raise ValueError(f"Categoría de reconocimiento inválida: {category}")
+    db_path = ensure_initialized(data_dir)
+    now = _now_iso()
+    with _connect(db_path) as conn:
+        snap = _pick_target_snapshot(conn, snapshot_id=snapshot_id, course_name=course_name)
+        if not snap:
+            raise ValueError("No existe un corte guardado al cual vincular el reconocimiento.")
+        cid, st_id, skey, sname = _resolve_student_and_course(
+            conn, student_key=student_key, student_name=student_name, course_name=snap["course_name"]
+        )
+        sid = int(snap["id"])
+        existing = conn.execute(
+            "SELECT id FROM student_recognitions WHERE snapshot_id = ? AND student_key = ? AND category = ?",
+            (sid, skey, cat),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE student_recognitions
+                SET basis_summary = ?, is_manual = 1, status = 'confirmed', note = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (basis_summary.strip(), note.strip(), now, existing["id"]),
+            )
+            rid = int(existing["id"])
+        else:
+            cur = conn.execute(
+                """
+                INSERT INTO student_recognitions(
+                    course_id, snapshot_id, baseline_snapshot_id, student_id, student_key, student_name,
+                    category, basis_summary, metric_value, is_manual, tie_group, status, note, created_at, updated_at
+                ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, NULL, 1, 0, 'confirmed', ?, ?, ?)
+                """,
+                (cid or int(snap["course_id"]), sid, st_id, skey, sname, cat, basis_summary.strip(), note.strip(), now, now),
+            )
+            rid = int(cur.lastrowid)
+        row = conn.execute("SELECT * FROM student_recognitions WHERE id = ?", (rid,)).fetchone()
+        return dict(row)
+
+
+def update_recognition_status(
+    data_dir: str,
+    recognition_id: int,
+    *,
+    status: str,
+    note: str = "",
+) -> dict[str, Any]:
+    st_clean = status.strip().lower()
+    if st_clean not in ("suggested", "confirmed", "dismissed"):
+        raise ValueError(f"Estado de reconocimiento inválido: {status}")
+    db_path = ensure_initialized(data_dir)
+    now = _now_iso()
+    with _connect(db_path) as conn:
+        row = conn.execute("SELECT * FROM student_recognitions WHERE id = ?", (int(recognition_id),)).fetchone()
+        if not row:
+            raise ValueError(f"No se encontró el reconocimiento #{recognition_id}.")
+        conn.execute(
+            "UPDATE student_recognitions SET status = ?, note = ?, updated_at = ? WHERE id = ?",
+            (st_clean, note.strip() or row["note"], now, int(recognition_id)),
+        )
+        return dict(conn.execute("SELECT * FROM student_recognitions WHERE id = ?", (int(recognition_id),)).fetchone())
+
+
+def list_course_goals(data_dir: str, *, course_name: str = "") -> list[dict[str, Any]]:
+    db_path = get_db_path(data_dir)
+    if not db_path.is_file():
+        return []
+    with _connect(db_path) as conn:
+        sql = """
+            SELECT g.*, c.course_name
+            FROM course_goals g JOIN courses c ON c.id = g.course_id
+        """
+        params: list[Any] = []
+        if course_name.strip():
+            sql += " WHERE c.course_norm = ?"
+            params.append(lirmi_exports.norm_text(course_name))
+        sql += " ORDER BY CASE g.status WHEN 'active' THEN 0 WHEN 'in_review' THEN 1 ELSE 2 END, g.id DESC"
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def save_course_goal(
+    data_dir: str,
+    *,
+    title: str,
+    course_name: str = "",
+    category: str = "meta_colectiva",
+    target_description: str = "",
+    activity_plan: str = "",
+    next_review_date: str = "",
+    meeting_snapshot_id: int | None = None,
+) -> dict[str, Any]:
+    if not title.strip():
+        raise ValueError("El título de la meta o actividad de orientación es obligatorio.")
+    if next_review_date.strip() and not _to_iso_cmp(next_review_date):
+        raise ValueError("La fecha de revisión debe tener formato DD-MM-AAAA.")
+    cat = category.strip().lower() or "meta_colectiva"
+    if cat not in ("meta_colectiva", "orientacion"):
+        raise ValueError(f"Categoría de meta inválida: {category}")
+    db_path = ensure_initialized(data_dir)
+    now = _now_iso()
+    with _connect(db_path) as conn:
+        cid: int | None = None
+        if course_name.strip():
+            c = conn.execute(
+                "SELECT id FROM courses WHERE course_norm = ? ORDER BY school_year DESC, id DESC LIMIT 1",
+                (lirmi_exports.norm_text(course_name),),
+            ).fetchone()
+            if c:
+                cid = int(c["id"])
+        if cid is None:
+            c2 = conn.execute("SELECT id FROM courses ORDER BY school_year DESC, id DESC LIMIT 1").fetchone()
+            if not c2:
+                raise ValueError("No hay ningún curso registrado en SQLite aún para asociar la meta.")
+            cid = int(c2["id"])
+        cur = conn.execute(
+            """
+            INSERT INTO course_goals(
+                course_id, title, category, target_description, activity_plan,
+                next_review_date, meeting_snapshot_id, status, review_note, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', '', ?, ?)
+            """,
+            (
+                cid,
+                title.strip(),
+                cat,
+                target_description.strip(),
+                activity_plan.strip(),
+                next_review_date.strip(),
+                meeting_snapshot_id,
+                now,
+                now,
+            ),
+        )
+        return dict(conn.execute("SELECT * FROM course_goals WHERE id = ?", (int(cur.lastrowid),)).fetchone())
+
+
+def update_course_goal(
+    data_dir: str,
+    goal_id: int,
+    *,
+    status: str = "",
+    review_note: str = "",
+    next_review_date: str = "",
+) -> dict[str, Any]:
+    db_path = ensure_initialized(data_dir)
+    now = _now_iso()
+    with _connect(db_path) as conn:
+        row = conn.execute("SELECT * FROM course_goals WHERE id = ?", (int(goal_id),)).fetchone()
+        if not row:
+            raise ValueError(f"No se encontró la meta grupal #{goal_id}.")
+        st_clean = status.strip().lower() if status.strip() else row["status"]
+        if st_clean not in ("active", "in_review", "achieved", "closed"):
+            raise ValueError(f"Estado de meta inválido: {status}")
+        if next_review_date.strip() and not _to_iso_cmp(next_review_date):
+            raise ValueError("La fecha de revisión debe tener formato DD-MM-AAAA.")
+        conn.execute(
+            """
+            UPDATE course_goals
+            SET status = ?, review_note = ?, next_review_date = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                st_clean,
+                review_note.strip() or row["review_note"],
+                next_review_date.strip() or row["next_review_date"],
+                now,
+                int(goal_id),
+            ),
+        )
+        return dict(conn.execute("SELECT * FROM course_goals WHERE id = ?", (int(goal_id),)).fetchone())

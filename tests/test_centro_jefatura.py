@@ -228,6 +228,12 @@ class TestCentroJefatura(unittest.TestCase):
                         self.assertIn("privacyMode", body)
                         self.assertIn("unoverridable_critical", body)
                         self.assertIn("data-rectify-go", body)
+                        self.assertIn("btnRunAttSim", body)
+                        self.assertIn("btnSuggestRecognitions", body)
+                        self.assertIn("btnSaveRecognition", body)
+                        self.assertIn("btnSaveCourseGoal", body)
+                        self.assertIn("inpCfgS2End", body)
+                        self.assertIn("panelAttSimulator", body)
                 finally:
                     srv.shutdown()
                     srv.server_close()
@@ -1179,6 +1185,275 @@ class TestCentroJefatura(unittest.TestCase):
             history_db.admin_manage_storage(tmp, action="delete_snapshot", target_id=str(snaps[0]["id"]), dry_run=False)
             self.assertEqual(len(history_db.list_snapshots(tmp)), 0)
             self.assertTrue(doc_file.is_file())
+
+    def test_phase4_pedagogical_radar_matrix_patterns_and_working_days_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            calif_p = Path(tmp) / "calif.xlsx"
+            att_p = Path(tmp) / "att.xlsx"
+            inas_p = Path(tmp) / "inas.xlsx"
+            _make_calif_xlsx(
+                calif_p,
+                course="6° Básico A",
+                period="Primer semestre 2027",
+                cutoff="20-05-2027",
+                x_tag="X1",
+                rows=[
+                    (1, "20111111-1", "Araya Soto Camila", 5.9, False),
+                    (2, "20222222-2", "Bustos Mora Diego", 3.9, False),
+                    (3, "20333333-3", "Campos Ruiz Elena", 6.0, False),
+                    (4, "20444444-4", "Diaz Vega Lucas", None, False),
+                ],
+            )
+            _make_att_students_xlsx(
+                att_p,
+                [
+                    ("Araya Soto Camila", 80, "20111111-1"),
+                    ("Bustos Mora Diego", 90, "20222222-2"),
+                    ("Campos Ruiz Elena", 100, "20333333-3"),
+                    ("Diaz Vega Lucas", "", "20444444-4"),
+                ],
+                include_run=True,
+            )
+            # Inasistencias workbook with Fri 14-05-2027 + Mon 17-05-2027 streak (2 abs for Camila out of 10 DT -> 80%)
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.append(["Curso", "RUN", "Apellido paterno", "Apellido materno", "Nombres", "Fecha de inasistencia", "Motivo justificación", "Justificado por"])
+            ws.append(["6° Básico A", "20111111-1", "Araya", "Soto", "Camila", "14-05-2027", "Sin justificar", ""])
+            ws.append(["6° Básico A", "20111111-1", "Araya", "Soto", "Camila", "17-05-2027", "Licencia médica", "Apoderado"])
+            ws.append(["6° Básico A", "20222222-2", "Bustos", "Mora", "Diego", "12-05-2027", "Sin justificar", ""])
+            wb.save(inas_p)
+
+            bundle = lirmi_exports.build_jefatura_bundle(
+                course="6° Básico A",
+                period="Primer semestre 2027",
+                start_date="04-03-2027",
+                cutoff="20-05-2027",
+                calificaciones_path=str(calif_p),
+                asistencia_estudiantes_path=str(att_p),
+                detalle_inasistencias_path=str(inas_p),
+            )
+            # Verify working_days_origin persisted in bundle without altering official attendance
+            self.assertEqual(bundle["details"]["attendance_summary"]["working_days_origin"], "reconstructed_from_pct_and_absences")
+            by_name = {s["name"]: s for s in bundle["details"]["students_detail"]}
+            self.assertEqual(by_name["Araya Soto Camila"]["working_days_origin"], "reconstructed_from_pct_and_absences")
+            self.assertEqual(by_name["Araya Soto Camila"]["attendance"], 80.0)
+            self.assertEqual(by_name["Diaz Vega Lucas"]["working_days_origin"], "missing")
+
+            # Add one empty subject column across all students -> radar must report mean=None
+            for sd in bundle["details"]["students_detail"]:
+                sd["subjects"]["Artes"] = None
+            bundle["details"]["subjects"].append("Artes")
+
+            ing = history_db.ingest_snapshot(
+                tmp,
+                school_name="Colegio Santa María",
+                institution_id=21069,
+                school_year=2027,
+                report=bundle["report"],
+                details=bundle["details"],
+                sync_meta=None,
+                source_label="Corte Phase 4",
+            )
+            analytics = history_db.get_pedagogical_analytics(tmp, snapshot_id=ing["snapshot_id"])
+            self.assertTrue(analytics["has_snapshot"])
+            self.assertEqual(analytics["valid_overall_count"], 3)
+            self.assertAlmostEqual(analytics["computed_overall_mean"], round((5.9 + 3.9 + 6.0) / 3, 2), places=2)
+
+            radar_by_sub = {r["subject"]: r for r in analytics["subjects_radar"]}
+            leng = radar_by_sub["Lenguaje"]
+            self.assertEqual(leng["valid_count"], 3)
+            self.assertEqual(leng["missing_count"], 1)
+            self.assertEqual(leng["bands"], {"destacado": 1, "adecuado": 1, "seguimiento": 0, "insuficiente": 1, "sin_dato": 1})
+            self.assertIsNone(radar_by_sub["Artes"]["mean"])
+
+            # Needs matrix: no global score, missing attendance never marked 'ok'
+            mat_by_name = {m["name"]: m for m in analytics["needs_matrix"]}
+            self.assertNotIn("score", mat_by_name["Diaz Vega Lucas"])
+            self.assertEqual(mat_by_name["Diaz Vega Lucas"]["dimensions"]["asistencia"]["state"], "pendiente")
+            self.assertEqual(mat_by_name["Bustos Mora Diego"]["dimensions"]["academico"]["state"], "apoyo")
+
+            # Temporal patterns: Mon/Fri absences + Fri->Mon consecutive streak detected; tardies omitted explicitly
+            pats = analytics["attendance_patterns"]
+            self.assertTrue(pats["has_verified_dates"])
+            self.assertEqual(pats["verified_events_count"], 3)
+            self.assertTrue(any("Araya" in st["student_name"] and st["days"] == 2 for st in pats["streaks"]))
+            self.assertFalse(analytics["tardies_patterns"]["has_individual_dates"])
+
+    def test_phase4_attendance_simulator_recognitions_goals_and_v3_to_v4_migration(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # First test clean SQLite v3 -> v4 migration with pre_migration ZIP backup
+            db_path = history_db.get_db_path(tmp)
+            conn = sqlite3.connect(str(db_path))
+            try:
+                for ver, desc, stmts in history_db.MIGRATIONS:
+                    if ver <= 3:
+                        for sql in stmts:
+                            conn.execute(sql)
+                        conn.execute(
+                            "INSERT INTO schema_migrations(version, applied_at, description) VALUES (?, ?, ?)",
+                            (ver, "2027-08-01 10:00:00", desc),
+                        )
+                conn.execute(
+                    "INSERT INTO courses(school_name, institution_id, course_name, course_norm, school_year, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    ("Colegio Santa María", 21069, "6° Básico A", "6° basico a", 2027, "2027-08-01 10:00:00"),
+                )
+                conn.execute(
+                    "INSERT INTO students(student_key, run_hash, canonical_name, name_norm, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    ("runh:aaa", "runh:aaa", "Araya Soto Camila", "ARAYA SOTO CAMILA", "2027-08-01 10:00:00", "2027-08-01 10:00:00"),
+                )
+                conn.execute(
+                    "INSERT INTO enrollments(course_id, student_id, n_lista, status, first_seen_at, last_seen_at) VALUES (1, 1, 1, 'active', '2027-08-01', '2027-08-01')"
+                )
+                conn.execute(
+                    "INSERT INTO snapshots(course_id, period, period_norm, cutoff, cutoff_iso, start_date, extracted_at, content_hash, hash_version, is_latest_revision, is_partial, source_label, student_count, report_json, details_meta_json, sync_meta_json) VALUES (1, 'Primer semestre 2027', 'primer semestre 2027', '03-07-2027', '2027-07-03', '04-03-2027', '2027-07-03', 'h1', 2, 1, 0, 'S1 Final', 1, '{}', '{}', '{}')"
+                )
+                conn.execute(
+                    "INSERT INTO snapshot_indicators(snapshot_id, student_id, student_name, grade, attendance, working_days, attended_days, subjects_json, provenance_json) VALUES (1, 1, 'Araya Soto Camila', 5.2, 80.0, 20, 16, '{}', '{\"att\":\"verified\"}')"
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            history_db.ensure_initialized(tmp)
+            zips = list(history_db.get_backups_dir(tmp).glob("pre_migration_*.zip"))
+            self.assertGreaterEqual(len(zips), 1)
+
+            # Simulator on S1 (effective cutoff 03-07-2027) -> bounded >= 0, does NOT modify SQLite attendance
+            sim_0 = history_db.simulate_attendance_projection(tmp, snapshot_id=1, target_pct=85.0, remaining_days=0)
+            self.assertEqual(sim_0["cutoff"], "03-07-2027")
+            self.assertEqual(sim_0["rows"][0]["sim_status"], "inalcanzable")
+            self.assertEqual(sim_0["rows"][0]["days_origin"], "reconstructed_from_pct_and_absences")
+            self.assertEqual(sim_0["rows"][0]["official_attendance"], 80.0)
+
+            sim_past = history_db.simulate_attendance_projection(tmp, snapshot_id=1, target_pct=85.0, remaining_days=-5)
+            self.assertEqual(sim_past["remaining_days"], 0)
+
+            # Seed two compatible S2 cuts with ties + missing attendance student
+            def _s2_cut(cutoff: str, grades_att: list[tuple[str, str, float, float | None, int | None, int | None, str, int | None]]):
+                rep = {
+                    "course": "6° Básico A",
+                    "period": "Segundo semestre 2027",
+                    "cutoff": cutoff,
+                    "classGrade": 6.0,
+                    "classAttendance": 90.0,
+                    "positive": 2,
+                    "negative": 0,
+                    "students": [{"name": n, "grade": g, "attendance": a} for _, n, g, a, _, _, _, _ in grades_att],
+                }
+                det = {
+                    "start_date": "27-07-2027",
+                    "students_detail": [
+                        {
+                            "student_key": sk,
+                            "run_hash": sk,
+                            "name": n,
+                            "grade": g,
+                            "attendance": a,
+                            "att_status_kind": att_st,
+                            "working_days": wd,
+                            "attended_days": ad,
+                            "working_days_origin": "reconstructed_from_pct_and_absences" if wd else "missing",
+                            "tardies": tar,
+                            "tardies_status": "verified" if tar is not None else "source_missing",
+                            "subjects": {"Lenguaje": g},
+                        }
+                        for sk, n, g, a, wd, ad, att_st, tar in grades_att
+                    ],
+                }
+                return history_db.ingest_snapshot(
+                    tmp, school_name="Colegio Santa María", institution_id=21069, school_year=2027,
+                    report=rep, details=det, sync_meta=None, source_label=f"Corte {cutoff}"
+                )["snapshot_id"]
+
+            sid_s2_a = _s2_cut("15-08-2027", [
+                ("runh:aaa", "Araya Soto Camila", 5.0, 82.0, 20, 16, "verified", 2),
+                ("runh:bbb", "Bustos Mora Diego", 5.1, 100.0, 20, 20, "verified", 0),
+                ("runh:ccc", "Campos Ruiz Elena", 6.0, 100.0, 20, 20, "verified", 0),
+                ("runh:ddd", "Diaz Vega Lucas", 5.5, None, None, None, "source_missing", None),
+            ])
+            sid_s2_b = _s2_cut("15-10-2027", [
+                ("runh:aaa", "Araya Soto Camila", 5.6, 88.0, 50, 44, "verified", 2),
+                ("runh:bbb", "Bustos Mora Diego", 5.7, 100.0, 50, 50, "verified", 0),
+                ("runh:ccc", "Campos Ruiz Elena", 6.2, 99.0, 50, 49, "verified", 0),
+                ("runh:ddd", "Diaz Vega Lucas", 5.5, None, None, None, "source_missing", None),
+            ])
+
+            # Simulator with 5 remaining days -> Camila needs ceil(0.85*55 - 44)=3 -> achievable; Diego needs 0 -> asegurada; Lucas -> sin_base
+            sim_b = history_db.simulate_attendance_projection(tmp, snapshot_id=sid_s2_b, target_pct=85.0, remaining_days=5)
+            by_sim = {r["name"]: r for r in sim_b["rows"]}
+            self.assertEqual(by_sim["Araya Soto Camila"]["needed_days"], 3)
+            self.assertEqual(by_sim["Araya Soto Camila"]["sim_status"], "alcanzable")
+            self.assertEqual(by_sim["Bustos Mora Diego"]["needed_days"], 0)
+            self.assertEqual(by_sim["Bustos Mora Diego"]["sim_status"], "asegurada")
+            self.assertEqual(by_sim["Diaz Vega Lucas"]["sim_status"], "sin_base")
+
+            # Recognitions with incompatible baseline (S1 snap=1 vs S2 sid_s2_b) MUST block progreso/superacion!
+            rec_incomp = history_db.suggest_recognitions(tmp, snapshot_id=sid_s2_b, baseline_snapshot_id=1)
+            self.assertTrue(rec_incomp["progress_blocked"])
+            self.assertFalse(any(it["category"] in ("progreso", "superacion") for it in rec_incomp["items"]))
+
+            # Compatible baseline (sid_s2_a -> sid_s2_b): Camila & Diego both tied at +0.6 grade_delta -> BOTH included in progreso!
+            rec_comp = history_db.suggest_recognitions(tmp, snapshot_id=sid_s2_b, baseline_snapshot_id=sid_s2_a)
+            self.assertFalse(rec_comp["progress_blocked"])
+            prog_names = {it["student_name"] for it in rec_comp["items"] if it["category"] == "progreso"}
+            self.assertEqual(prog_names, {"Araya Soto Camila", "Bustos Mora Diego"})
+            punt_names = {it["student_name"] for it in rec_comp["items"] if it["category"] == "puntualidad"}
+            self.assertEqual(punt_names, {"Bustos Mora Diego", "Campos Ruiz Elena"})
+
+            # Manual selection & confirm/dismiss
+            manual = history_db.save_student_recognition(
+                tmp, student_key="runh:ddd", student_name="Diaz Vega Lucas", course_name="6° Básico A",
+                snapshot_id=sid_s2_b, basis_summary="Compañerismo destacado en trabajo grupal.",
+            )
+            self.assertEqual(manual["status"], "confirmed")
+
+            # Collective goal with next_review_date appears in Mi Jefatura Hoy agenda
+            today = datetime.date.today()
+            due_soon = (today + datetime.timedelta(days=2)).strftime("%d-%m-%Y")
+            gl = history_db.save_course_goal(
+                tmp, title="Campaña asistencia puntual", course_name="6° Básico A",
+                category="meta_colectiva", next_review_date=due_soon,
+            )
+            hoy = history_db.get_mi_jefatura_hoy(tmp, course_name="6° Básico A")
+            self.assertTrue(any(it["item_type"] == "goal" and it["id"] == gl["id"] for it in hoy["agenda_upcoming"]))
+            history_db.update_course_goal(tmp, gl["id"], status="achieved", review_note="Meta lograda en reunión.")
+
+            # Idempotent repeat of ensure_initialized + v4 backup & restore
+            history_db.ensure_initialized(tmp)
+            history_db.ensure_initialized(tmp)
+            bak = history_db.create_backup(tmp, reason="manual_v4_test")
+            res_res = history_db.restore_backup(tmp, bak["path"])
+            self.assertGreaterEqual(res_res["snapshots_count"], 3)
+            self.assertTrue(any(g["status"] == "achieved" for g in history_db.list_course_goals(tmp, course_name="6° Básico A")))
+
+        # Also test direct v2 -> v4 migration
+        with tempfile.TemporaryDirectory() as tmp2:
+            db2 = history_db.get_db_path(tmp2)
+            c2 = sqlite3.connect(str(db2))
+            try:
+                for ver, desc, stmts in history_db.MIGRATIONS:
+                    if ver <= 2:
+                        for sql in stmts:
+                            c2.execute(sql)
+                        c2.execute(
+                            "INSERT INTO schema_migrations(version, applied_at, description) VALUES (?, ?, ?)",
+                            (ver, "2027-05-01 10:00:00", desc),
+                        )
+                c2.commit()
+            finally:
+                c2.close()
+            history_db.ensure_initialized(tmp2)
+            c2 = sqlite3.connect(str(db2))
+            try:
+                ver_row = c2.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+                self.assertEqual(ver_row[0], history_db.SCHEMA_VERSION)
+                tbls = {r[0] for r in c2.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                self.assertIn("student_recognitions", tbls)
+                self.assertIn("course_goals", tbls)
+            finally:
+                c2.close()
 
 
 if __name__ == "__main__":
