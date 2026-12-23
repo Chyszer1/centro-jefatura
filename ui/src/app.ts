@@ -857,6 +857,13 @@ const state: {
   goalTarget: string;
   goalPlan: string;
   goalDue: string;
+  traspasoTemplateDraft: string;
+  traspasoResult: {
+    output_path?: string;
+    filename?: string;
+    filled_sections?: string[];
+    blank_sections?: string[];
+  } | null;
   search: string;
   detailSearch: string;
   detailFilter: "all" | "risk" | "neg" | "tardy";
@@ -954,6 +961,8 @@ const state: {
   goalTarget: "",
   goalPlan: "",
   goalDue: "",
+  traspasoTemplateDraft: "",
+  traspasoResult: null,
   search: "",
   detailSearch: "",
   detailFilter: "all",
@@ -1378,6 +1387,7 @@ function resetCourseViewState(): void {
   state.customSimulation = null;
   state.recogSuggestedResult = null;
   state.recogBaselineId = "";
+  state.traspasoResult = null;
 }
 
 function setPrivacyMode(mode: "privado" | "reunion" | "anonimo"): void {
@@ -1872,6 +1882,56 @@ async function handleGeneratePpts(allowCritical = false, anonymous = false): Pro
     state.openPopover = null;
     state.activeModal = null;
     setToast(`PowerPoint generados en ${res.target_dir || res.out_dir}`, "ok");
+  }
+  render();
+}
+
+async function handleGenerateTraspasoDocx(allowCritical = false): Promise<void> {
+  if (state.projectorMode) {
+    setToast("El documento Traspaso .docx contiene nóminas nominales; vuelve a modo Privado para generarlo.", "info");
+    render();
+    return;
+  }
+  if (state.dirty && state.draft) {
+    const saved = await callServer<DashboardPayload>("save_jefatura_draft", {
+      report: state.draft,
+      out_dir: state.outDirDraft || "",
+    });
+    if (!saved) return;
+    state.dirty = false;
+    syncDash(saved);
+  }
+  const rd = state.dash?.export_readiness;
+  if (rd?.has_blocking) {
+    setToast("Completa las validaciones obligatorias antes de generar el Traspaso: " + rd.blocking.join(" | "), "error");
+    render();
+    return;
+  }
+  if (rd?.unoverridable_critical) {
+    setToast("Exportación bloqueada por discrepancia crítica de curso, año o período.", "error");
+    render();
+    return;
+  }
+  const res = await callServer<
+    DashboardPayload & {
+      traspaso_result?: {
+        output_path?: string;
+        filename?: string;
+        filled_sections?: string[];
+        blank_sections?: string[];
+      };
+    }
+  >("generate_traspaso_docx", {
+    out_dir: state.outDirDraft || "",
+    template_path: state.traspasoTemplateDraft.trim(),
+    create_subfolder: true,
+    allow_critical: allowCritical,
+  });
+  if (res) {
+    state.traspasoResult = res.traspaso_result || null;
+    syncDash(res);
+    state.tab = "salidas";
+    setToast(`Traspaso Word (.docx) generado en ${res.target_dir || res.out_dir}`, "ok");
   }
   render();
 }
@@ -4299,6 +4359,33 @@ function renderSalidas(dash: DashboardPayload): string {
         </div>
       </section>
 
+      <section class="fp-panel fp-stack" id="panelTraspasoDocx">
+        <div class="fp-chart-head">
+          <div>
+            <h2 class="fp-panel-title" style="margin:0">Traspaso de Curso Institucional (.docx)</h2>
+            <div class="fp-sub">Rellena la plantilla Word oficial usando <strong>solo datos verificados de Lirmi</strong> (matrícula final, retirados, asistencia, evolución, destacados, metas registradas y rendimiento por asignatura), dejando en blanco las secciones sin fuente sin inventar cifras.</div>
+          </div>
+          <button type="button" id="btnGenTraspasoDocx" class="fp-btn fp-btn-primary" ${state.busy || state.projectorMode ? "disabled" : ""}>Generar Traspaso (.docx)</button>
+        </div>
+        ${
+          state.projectorMode
+            ? `<div class="fp-warn-banner">Modo ${state.privacyMode === "anonimo" ? "Anónimo" : "Reunión"} activo: la exportación nominal de Traspaso Word está deshabilitada en pantalla pública.</div>`
+            : `<label class="fp-field">
+                <span>Plantilla Word personalizada (opcional; vacío = plantilla institucional incluida)</span>
+                <input id="inpTraspasoTemplate" class="fp-input" value="${esc(state.traspasoTemplateDraft)}" placeholder="Usar plantilla institucional incluida (Traspaso-de-curso-Plantilla.docx)" />
+              </label>`
+        }
+        ${
+          state.traspasoResult
+            ? `<div class="fp-diff-box">
+                <strong>Último Traspaso generado:</strong> ${esc(state.traspasoResult.filename || "")}
+                ${(state.traspasoResult.filled_sections || []).length ? `<div class="fp-sub" style="margin-top:4px"><strong>Completado desde Lirmi:</strong> ${(state.traspasoResult.filled_sections || []).map((s) => esc(s)).join(" · ")}</div>` : ""}
+                ${(state.traspasoResult.blank_sections || []).length ? `<div class="fp-sub" style="margin-top:2px"><strong>En blanco (sin fuente Lirmi):</strong> ${(state.traspasoResult.blank_sections || []).map((s) => esc(s)).join(" · ")}</div>` : ""}
+              </div>`
+            : ""
+        }
+      </section>
+
       <section class="fp-panel fp-stack">
         <div class="fp-chart-head">
           <h2 class="fp-panel-title" style="margin:0">Archivos encontrados en carpeta (${files.length})</h2>
@@ -4322,7 +4409,7 @@ function renderSalidas(dash: DashboardPayload): string {
                       </div>`
                   )
                   .join("")
-              : `<div class="fp-muted">No hay archivos .pptx aún en esta carpeta. Pulsa «Generar ambos PPTX».</div>`
+              : `<div class="fp-muted">No hay archivos .pptx o .docx aún en esta carpeta. Pulsa «Generar ambos PPTX» o «Generar Traspaso (.docx)».</div>`
           }
         </div>
       </section>
@@ -5151,6 +5238,10 @@ function bindEvents(): void {
   document.getElementById("btnTopGenerate")?.addEventListener("click", () => void openPreExportReview());
   document.getElementById("btnPopoverGenerate")?.addEventListener("click", () => void openPreExportReview());
   document.getElementById("btnGenSalidas")?.addEventListener("click", () => void openPreExportReview());
+  document.getElementById("inpTraspasoTemplate")?.addEventListener("input", (e) => {
+    state.traspasoTemplateDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("btnGenTraspasoDocx")?.addEventListener("click", () => void handleGenerateTraspasoDocx());
   document.getElementById("btnOnboardDemo")?.addEventListener("click", () => void handleLoadDemo());
   document.getElementById("btnPopoverDemo")?.addEventListener("click", () => void handleLoadDemo());
   document.getElementById("btnOpenClearModal")?.addEventListener("click", () => {

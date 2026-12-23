@@ -15,6 +15,7 @@ import zipfile
 from pathlib import Path
 
 import openpyxl
+import docx
 
 ROOT = Path(__file__).resolve().parent.parent
 SERVER_DIR = ROOT / "server"
@@ -27,6 +28,7 @@ import local_web_server  # noqa: E402
 import app_server  # noqa: E402
 import jefatura_cdp_sync  # noqa: E402
 import lirmi_exports  # noqa: E402
+import traspaso_docx  # noqa: E402
 import updater  # noqa: E402
 import version  # noqa: E402
 
@@ -238,6 +240,9 @@ class TestCentroJefatura(unittest.TestCase):
                         self.assertIn("btnSaveCourseGoal", body)
                         self.assertIn("inpCfgS2End", body)
                         self.assertIn("panelAttSimulator", body)
+                        self.assertIn("btnGenTraspasoDocx", body)
+                        self.assertIn("panelTraspasoDocx", body)
+                        self.assertIn("inpTraspasoTemplate", body)
                 finally:
                     srv.shutdown()
                     srv.server_close()
@@ -1458,6 +1463,141 @@ class TestCentroJefatura(unittest.TestCase):
                 self.assertIn("course_goals", tbls)
             finally:
                 c2.close()
+
+    def test_traspaso_docx_generation_strict_non_invention_and_sections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_data, old_state, old_det, old_set = (
+                app_server.DATA_DIR,
+                app_server.STATE_FILE,
+                app_server.DETAILS_FILE,
+                app_server.SETTINGS_FILE,
+            )
+            try:
+                app_server.DATA_DIR = tmp
+                app_server.STATE_FILE = os.path.join(tmp, "current_report.json")
+                app_server.DETAILS_FILE = os.path.join(tmp, "current_details.json")
+                app_server.SETTINGS_FILE = os.path.join(tmp, "settings.json")
+                app_server.save_school_config(
+                    school_year=2027,
+                    s1_start="04-03-2027",
+                    s1_end="03-07-2027",
+                    s2_start="27-07-2027",
+                    s2_end="18-12-2027",
+                )
+
+                out_dir = Path(tmp) / "salidas"
+                rep = {
+                    "course": "6° Básico A",
+                    "period": "Año completo 2027",
+                    "cutoff": "18-12-2027",
+                    "classGrade": 5.7,
+                    "classAttendance": 89.0,
+                    "positive": 12,
+                    "negative": 4,
+                    "students": [
+                        {"name": "Araya Soto Camila", "grade": 6.7, "attendance": 99.0},
+                        {"name": "Bustos Mora Diego", "grade": 5.0, "attendance": 88.0},
+                        {"name": "Campos Ruiz Elena", "grade": 6.5, "attendance": 98.0},
+                        {"name": "Diaz Vega Lucas", "grade": 4.0, "attendance": 82.0},
+                    ],
+                }
+                det = {
+                    "start_date": "04-03-2027",
+                    "cutoff": "18-12-2027",
+                    "teacher_name": "Docente Prueba Demo",
+                    "withdrawn_count": 1,
+                    "withdrawn_names": ["Retirado Demo Uno"],
+                    "subjects": ["Lenguaje y Comunicación", "Matemática", "(**)Religión (Católica)"],
+                    "attendance_summary": {
+                        "pct_official": 89.0,
+                        "pct_with_medical": 92.5,
+                        "pct_with_justified": 93.6,
+                        "total_attended_days": 340,
+                        "total_student_days": 382,
+                        "total_medical_leaves": 14,
+                        "total_justified": 18,
+                        "total_unjustified": 24,
+                        "total_absences": 42,
+                    },
+                    "students_detail": [
+                        {
+                            "n_lista": 1,
+                            "student_key": "runh:aaa",
+                            "name": "Araya Soto Camila",
+                            "grade": 6.7,
+                            "attendance": 99.0,
+                            "att_status_kind": "verified",
+                            "subjects": {"Lenguaje y Comunicación": 6.8, "Matemática": 6.6, "(**)Religión (Católica)": "MB"},
+                        },
+                        {
+                            "n_lista": 2,
+                            "student_key": "runh:bbb",
+                            "name": "Bustos Mora Diego",
+                            "grade": 5.0,
+                            "attendance": 88.0,
+                            "att_status_kind": "verified",
+                            "subjects": {"Lenguaje y Comunicación": 5.0, "Matemática": 4.9, "(**)Religión (Católica)": "B"},
+                        },
+                        {
+                            "n_lista": 3,
+                            "student_key": "runh:ccc",
+                            "name": "Campos Ruiz Elena",
+                            "grade": 6.5,
+                            "attendance": 98.0,
+                            "att_status_kind": "verified",
+                            "subjects": {"Lenguaje y Comunicación": 6.4, "Matemática": 6.6, "(**)Religión (Católica)": "MB"},
+                        },
+                        {
+                            "n_lista": 4,
+                            "student_key": "runh:ddd",
+                            "name": "Diaz Vega Lucas",
+                            "grade": 4.0,
+                            "attendance": 82.0,
+                            "att_status_kind": "verified",
+                            "subjects": {"Lenguaje y Comunicación": 3.9, "Matemática": 4.1, "(**)Religión (Católica)": "S"},
+                        },
+                    ],
+                }
+                app_server._save_state(rep, is_demo=False, source_label="Lirmi CDP demo", details=det)
+                app_server._ingest_current_to_history(report=rep, details=det, sync_meta=None, source_label="Lirmi CDP demo")
+                app_server.save_course_goal(title="Meta lectura 2027", course_name="6° Básico A", target_description="Aumentar comprensión")
+
+                res = app_server.generate_traspaso_docx(out_dir=str(out_dir)).structuredContent
+                tr_res = res["traspaso_result"]
+                out_docx = Path(tr_res["output_path"])
+                self.assertTrue(out_docx.is_file())
+                self.assertTrue(any(f["filename"] == out_docx.name and "Word" in f["audience"] for f in res["existing_files"]))
+
+                d = docx.Document(str(out_docx))
+                self.assertIn("6° BÁSICO A (2027)", d.paragraphs[0].text)
+                self.assertIn("Docente Prueba Demo", d.paragraphs[1].text)
+                # Section I: Final=4, withdrawn preserved, Initial/Incorp strictly blank
+                t0 = d.tables[0]
+                self.assertEqual(t0.rows[1].cells[3].text.strip(), "4")
+                self.assertEqual(t0.rows[1].cells[1].text.strip(), "")
+                self.assertEqual(t0.rows[3].cells[0].text.strip(), "")
+                self.assertIn("Retirado Demo Uno", t0.rows[3].cells[2].text)
+                # Sections II..V & IX..XV strictly blank
+                self.assertEqual(d.tables[1].rows[2].cells[0].text.strip(), "")
+                self.assertEqual(d.tables[3].rows[1].cells[0].text.strip(), "")
+                self.assertEqual(d.tables[8].rows[2].cells[0].text.strip(), "")
+                # Section VIII: tied top & constant attendance present
+                dest_names = [r.cells[0].text.strip() for r in d.tables[7].rows[2:] if r.cells[0].text.strip()]
+                self.assertIn("Araya Soto Camila", dest_names)
+                self.assertIn("Campos Ruiz Elena", dest_names)
+                # Section X: Lenguaje (2 adec >=5.3, 1 elem 4.2-5.2, 1 insuf <4.2) + Religion concepts + Promedio Final
+                t9 = d.tables[9]
+                self.assertEqual(t9.rows[2].cells[1].text.strip(), "2 (50,0%)")
+                self.assertEqual(t9.rows[2].cells[2].text.strip(), "1 (25,0%)")
+                self.assertEqual(t9.rows[2].cells[3].text.strip(), "1 (25,0%)")
+                self.assertEqual(t9.rows[2].cells[4].text.strip(), "")
+                self.assertIn("MB=2", t9.rows[11].cells[5].text)
+                self.assertEqual(t9.rows[13].cells[5].text.strip(), "5,7")
+            finally:
+                app_server.DATA_DIR = old_data
+                app_server.STATE_FILE = old_state
+                app_server.DETAILS_FILE = old_det
+                app_server.SETTINGS_FILE = old_set
 
 
 if __name__ == "__main__":

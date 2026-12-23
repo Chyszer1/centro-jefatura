@@ -144,6 +144,7 @@ TOOL_REGISTRY = {
         "load_demo_sample",
         "clear_jefatura_data",
         "generate_jefatura_ppts",
+        "generate_traspaso_docx",
         "check_app_updates",
         "apply_app_update",
         "rollback_app_update",

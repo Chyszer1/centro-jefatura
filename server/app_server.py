@@ -26,6 +26,7 @@ import app_paths
 import history_db
 import jefatura_cdp_sync
 import lirmi_exports
+import traspaso_docx
 import updater
 import version
 
@@ -405,10 +406,19 @@ def _list_pptx_files(out_dir: str) -> list[dict[str, Any]]:
             dirs[:] = []
             continue
         for fname in files:
-            if fname.lower().endswith(".pptx"):
+            low_f = fname.lower()
+            if low_f.endswith((".pptx", ".docx")):
                 fp = os.path.join(root, fname)
                 mtime = os.path.getmtime(fp)
                 rel_name = fname if rel == "." else os.path.join(rel, fname)
+                if low_f.endswith(".docx"):
+                    audience = "Traspaso de Curso (Word)"
+                elif "anonim" in low_f:
+                    audience = "Resumen Anónimo"
+                elif "interno" in low_f:
+                    audience = "Equipo Interno"
+                else:
+                    audience = "Apoderados"
                 found.append(
                     (
                         mtime,
@@ -419,7 +429,7 @@ def _list_pptx_files(out_dir: str) -> list[dict[str, Any]]:
                             "uri": "file:///" + fp.replace("\\", "/"),
                             "size_kb": round(os.path.getsize(fp) / 1024, 1),
                             "modified": datetime.fromtimestamp(mtime).strftime("%d-%m-%Y %H:%M"),
-                            "audience": "Equipo Interno" if "interno" in fname.lower() else "Apoderados",
+                            "audience": audience,
                         },
                     )
                 )
@@ -1184,6 +1194,78 @@ def generate_jefatura_ppts(out_dir: str = "", create_subfolder: bool = True, all
                 text="Presentaciones generadas en:\n" + "\n".join(generated),
             )
         ],
+        structuredContent=dash,
+    )
+
+
+@mcp.tool(name="generate_traspaso_docx", title="Generar Traspaso de Curso institucional (.docx)", meta={"ui": {"visibility": ["app"]}})
+def generate_traspaso_docx(
+    out_dir: str = "",
+    template_path: str = "",
+    teacher_name: str = "",
+    create_subfolder: bool = True,
+    allow_critical: bool = False,
+) -> CallToolResult:
+    state = _load_state()
+    if state is None:
+        raise ValueError("No hay datos de curso cargados en Centro Jefatura.")
+    report = validate_report(state["report"])
+    details = _load_details()
+    readiness = _build_export_readiness(state, details)
+    if readiness["has_blocking"]:
+        raise ValueError("No se puede generar Traspaso (.docx): " + " | ".join(readiness["blocking"]))
+    if readiness.get("unoverridable_critical"):
+        raise ValueError("Exportación bloqueada por discrepancia crítica de curso, año o período: " + " | ".join(readiness["critical"]))
+    if readiness["has_critical"] and not allow_critical:
+        raise ValueError("Exportación bloqueada por discrepancia crítica: " + " | ".join(readiness["critical"]))
+
+    settings = _load_settings()
+    base_dir = os.path.abspath(out_dir.strip() if out_dir and out_dir.strip() else settings.get("out_dir", DEFAULT_OUT_DIR))
+    _save_settings(out_dir=base_dir)
+
+    recogs = history_db.list_recognitions(DATA_DIR, course_name=report["course"])
+    goals = history_db.list_course_goals(DATA_DIR, course_name=report["course"])
+
+    res_doc = traspaso_docx.generate_traspaso_docx(
+        report=report,
+        details=details,
+        out_dir=base_dir,
+        template_path=template_path,
+        teacher_name=teacher_name,
+        school_year=int(settings.get("school_year") or datetime.now().year),
+        confirmed_recognitions=[r for r in recogs if r.get("status") == "confirmed"],
+        course_goals=goals,
+        data_dir=DATA_DIR,
+        create_subfolder=create_subfolder,
+    )
+
+    gen_meta = [
+        {
+            "name": res_doc["filename"],
+            "path": res_doc["output_path"],
+            "uri": res_doc["uri"],
+            "size_kb": res_doc["size_kb"],
+        }
+    ]
+    if not state.get("is_demo"):
+        history_db.log_report_version(
+            DATA_DIR,
+            snapshot_id=state.get("snapshot_id"),
+            target_dir=res_doc["target_dir"],
+            course=report["course"],
+            period=report["period"],
+            cutoff=report["cutoff"],
+            had_manual_edits=bool(state.get("has_manual_edits")),
+            draft_diffs=list(state.get("draft_diffs") or []),
+            files=[{"name": res_doc["filename"], "path": res_doc["output_path"]}],
+        )
+
+    dash = _dashboard_payload(base_dir)
+    dash["traspaso_result"] = res_doc
+    dash["generated"] = gen_meta
+    dash["target_dir"] = res_doc["target_dir"]
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Traspaso generado en: {res_doc['output_path']}")],
         structuredContent=dash,
     )
 

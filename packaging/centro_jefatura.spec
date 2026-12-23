@@ -9,6 +9,7 @@ datas = [
     (str(ROOT / "ui" / "app.html"), "ui"),
     (str(ROOT / "assets" / "colegio_santa_maria.ico"), "assets"),
     (str(ROOT / "assets" / "logo.svg"), "assets"),
+    (str(ROOT / "assets" / "Traspaso-de-curso-Plantilla.docx"), "assets"),
     (str(ROOT / "skills" / "lirmi-jefatura-ppt" / "assets"), "skills/lirmi-jefatura-ppt/assets"),
     (str(ROOT / "skills" / "lirmi-jefatura-ppt" / "scripts" / "generar.cjs"), "skills/lirmi-jefatura-ppt/scripts"),
     (str(ROOT / "skills" / "lirmi-jefatura-ppt" / "package.json"), "skills/lirmi-jefatura-ppt"),
@@ -37,6 +38,10 @@ hiddenimports = [
     "openpyxl",
     "requests",
     "websockets",
+    "docx",
+    "lxml",
+    "lxml.etree",
+    "traspaso_docx",
 ]
 
 a = Analysis(

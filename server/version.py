@@ -6,7 +6,7 @@ import os
 
 APP_NAME = "Centro Jefatura"
 APP_SLUG = "centro-jefatura"
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.2"
 DEFAULT_GITHUB_REPO = "Chyszer1/centro-jefatura"
 
 

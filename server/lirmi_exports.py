@@ -292,6 +292,7 @@ def parse_calificaciones_xlsx(path: str) -> dict[str, Any]:
         course_name = ""
         period = ""
         cutoff = ""
+        teacher_name = ""
         class_grade: float | None = None
         hdr_row_idx: int | None = None
 
@@ -308,6 +309,8 @@ def parse_calificaciones_xlsx(path: str) -> dict[str, Any]:
                     period = str(val_raw).strip()
                 elif k_norm == "fecha" and val_raw and not cutoff:
                     cutoff = str(val_raw).strip()
+                elif "profesor" in k_norm and val_raw and not teacher_name:
+                    teacher_name = str(val_raw).strip()
                 elif k_norm == "promedio curso" and val_raw is not None and class_grade is None:
                     class_grade = _parse_number(val_raw, 1.0, 7.0)
 
@@ -473,6 +476,7 @@ def parse_calificaciones_xlsx(path: str) -> dict[str, Any]:
             "course_name": course_name,
             "period": period,
             "cutoff": cutoff,
+            "teacher_name": teacher_name,
             "is_annual": is_annual,
             "x_tags": detected_x_tags,
             "class_grade": class_grade,
@@ -1544,6 +1548,7 @@ def build_jefatura_bundle(
     details = {
         "start_date": start_date,
         "cutoff": resolved_cutoff,
+        "teacher_name": (calif.get("teacher_name") or "") if calif else "",
         "is_annual": bool(calif and calif.get("is_annual")),
         "calif_cutoff_header": (calif.get("cutoff") or "") if calif else "",
         "withdrawn_count": len(calif["withdrawn"]) if calif else 0,
